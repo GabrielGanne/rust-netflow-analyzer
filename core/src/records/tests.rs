@@ -18,13 +18,13 @@ fn tuple_template() -> TemplateRecord {
     TemplateRecord::from_fields(
         256,
         vec![
-            field(IE_OCTET_DELTA_COUNT, 4),
-            field(IE_PACKET_DELTA_COUNT, 4),
-            field(IE_SOURCE_IPV4_ADDRESS, 4),
-            field(IE_DESTINATION_IPV4_ADDRESS, 4),
-            field(IE_SOURCE_TRANSPORT_PORT, 2),
-            field(IE_DESTINATION_TRANSPORT_PORT, 2),
-            field(IE_PROTOCOL_IDENTIFIER, 1),
+            field(elements::OCTET_DELTA_COUNT, 4),
+            field(elements::PACKET_DELTA_COUNT, 4),
+            field(elements::SOURCE_IPV4_ADDRESS, 4),
+            field(elements::DESTINATION_IPV4_ADDRESS, 4),
+            field(elements::SOURCE_TRANSPORT_PORT, 2),
+            field(elements::DESTINATION_TRANSPORT_PORT, 2),
+            field(elements::PROTOCOL_IDENTIFIER, 1),
         ],
     )
 }
@@ -110,9 +110,9 @@ fn from_record_prefers_flow_id_for_identity() {
     let tmpl = TemplateRecord::from_fields(
         257,
         vec![
-            field(IE_FLOW_ID, 8),
-            field(IE_SOURCE_IPV4_ADDRESS, 4),
-            field(IE_DESTINATION_IPV4_ADDRESS, 4),
+            field(elements::FLOW_ID, 8),
+            field(elements::SOURCE_IPV4_ADDRESS, 4),
+            field(elements::DESTINATION_IPV4_ADDRESS, 4),
         ],
     );
     let mut rec = 0x0102_0304_0506_0708_u64.to_be_bytes().to_vec();
@@ -133,7 +133,7 @@ fn from_record_prefers_flow_id_for_identity() {
 
 #[test]
 fn zero_flow_id_is_present_and_used_as_identity() {
-    let tmpl = TemplateRecord::from_fields(258, vec![field(IE_FLOW_ID, 8)]);
+    let tmpl = TemplateRecord::from_fields(258, vec![field(elements::FLOW_ID, 8)]);
     let fields = FlowFields::from_record(&tmpl, &[0; 8]).unwrap();
 
     assert_eq!(fields.flow_id, Some(0));
@@ -157,11 +157,11 @@ fn from_record_skips_unknown_and_enterprise_elements() {
         vec![
             field(9999, 2), // unknown element -> skipped
             TemplateField {
-                type_id: IE_PROTOCOL_IDENTIFIER,
+                type_id: elements::PROTOCOL_IDENTIFIER,
                 length: 1,
                 enterprise_number: Some(42), // enterprise -> not interpreted
             },
-            field(IE_SOURCE_TRANSPORT_PORT, 2),
+            field(elements::SOURCE_TRANSPORT_PORT, 2),
         ],
     );
     let rec = [0xAA, 0xBB, 0x11, 0x04, 0xD2];
@@ -176,8 +176,8 @@ fn from_record_handles_variable_length_short_form() {
     let tmpl = TemplateRecord::from_fields(
         400,
         vec![
-            field(IE_SOURCE_IPV6_ADDRESS, VARIABLE_LENGTH),
-            field(IE_SOURCE_TRANSPORT_PORT, 2),
+            field(elements::SOURCE_IPV6_ADDRESS, VARIABLE_LENGTH),
+            field(elements::SOURCE_TRANSPORT_PORT, 2),
         ],
     );
     let mut rec = vec![16]; // length prefix = 16
@@ -196,8 +196,10 @@ fn from_record_handles_variable_length_short_form() {
 #[test]
 fn from_record_handles_variable_length_long_form() {
     // 3-byte length form: 0xFF, then u16 length.
-    let tmpl =
-        TemplateRecord::from_fields(401, vec![field(IE_SOURCE_IPV6_ADDRESS, VARIABLE_LENGTH)]);
+    let tmpl = TemplateRecord::from_fields(
+        401,
+        vec![field(elements::SOURCE_IPV6_ADDRESS, VARIABLE_LENGTH)],
+    );
     let mut rec = vec![0xFF, 0x00, 16]; // long form, length = 16
     let addr: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     rec.extend_from_slice(&addr);
@@ -212,8 +214,8 @@ fn total_counters_are_recognized() {
     let tmpl = TemplateRecord::from_fields(
         500,
         vec![
-            field(IE_OCTET_TOTAL_COUNT, 4),
-            field(IE_PACKET_TOTAL_COUNT, 4),
+            field(elements::OCTET_TOTAL_COUNT, 4),
+            field(elements::PACKET_TOTAL_COUNT, 4),
         ],
     );
     let rec = [0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x02];
@@ -327,15 +329,15 @@ fn from_record_decodes_l2_qos_and_icmp_metadata() {
     let tmpl = TemplateRecord::from_fields(
         700,
         vec![
-            field(IE_INGRESS_INTERFACE, 4),
-            field(IE_EGRESS_INTERFACE, 4),
-            field(IE_SOURCE_MAC_ADDRESS, 6),
-            field(IE_DESTINATION_MAC_ADDRESS, 6),
-            field(IE_IP_CLASS_OF_SERVICE, 1),
-            field(IE_TCP_CONTROL_BITS, 2),
-            field(IE_VLAN_ID, 2),
-            field(IE_ICMP_TYPE_CODE_IPV4, 2),
-            field(IE_SOURCE_IPV4_ADDRESS, 4),
+            field(elements::INGRESS_INTERFACE, 4),
+            field(elements::EGRESS_INTERFACE, 4),
+            field(elements::SOURCE_MAC_ADDRESS, 6),
+            field(elements::DESTINATION_MAC_ADDRESS, 6),
+            field(elements::IP_CLASS_OF_SERVICE, 1),
+            field(elements::TCP_CONTROL_BITS, 2),
+            field(elements::VLAN_ID, 2),
+            field(elements::ICMP_TYPE_CODE_IPV4, 2),
+            field(elements::SOURCE_IPV4_ADDRESS, 4),
         ],
     );
     let mut rec = Vec::new();
@@ -381,8 +383,8 @@ fn ip_class_of_service_takes_precedence_over_post_variant() {
     let tmpl = TemplateRecord::from_fields(
         701,
         vec![
-            field(IE_POST_IP_CLASS_OF_SERVICE, 1),
-            field(IE_IP_CLASS_OF_SERVICE, 1),
+            field(elements::POST_IP_CLASS_OF_SERVICE, 1),
+            field(elements::IP_CLASS_OF_SERVICE, 1),
         ],
     );
     let rec = [0b0001_0000, 0b1011_1000]; // post -> DSCP 4, real -> DSCP 46
@@ -398,15 +400,16 @@ fn diffserv_code_points_are_decoded_unshifted() {
     let tmpl = TemplateRecord::from_fields(
         702,
         vec![
-            field(IE_POST_IP_DIFF_SERV_CODE_POINT, 1),
-            field(IE_IP_DIFF_SERV_CODE_POINT, 1),
+            field(elements::POST_IP_DIFF_SERV_CODE_POINT, 1),
+            field(elements::IP_DIFF_SERV_CODE_POINT, 1),
         ],
     );
     let fields = FlowFields::from_record(&tmpl, &[46, 20]).unwrap();
     assert_eq!(fields.dscp, 20);
 
     // Alone, the post code point is taken as-is (not shifted like a ToS byte).
-    let tmpl = TemplateRecord::from_fields(703, vec![field(IE_POST_IP_DIFF_SERV_CODE_POINT, 1)]);
+    let tmpl =
+        TemplateRecord::from_fields(703, vec![field(elements::POST_IP_DIFF_SERV_CODE_POINT, 1)]);
     let fields = FlowFields::from_record(&tmpl, &[46]).unwrap();
     assert_eq!(fields.dscp, 46);
     assert_eq!(fields.present & presence::DSCP, presence::DSCP);
@@ -417,8 +420,8 @@ fn resolves_delta_microsecond_timestamps_before_export_time() {
     let tmpl = TemplateRecord::from_fields(
         704,
         vec![
-            field(IE_FLOW_START_DELTA_MICROSECONDS, 4),
-            field(IE_FLOW_END_DELTA_MICROSECONDS, 4),
+            field(elements::FLOW_START_DELTA_MICROSECONDS, 4),
+            field(elements::FLOW_END_DELTA_MICROSECONDS, 4),
         ],
     );
     let mut rec = Vec::new();
@@ -498,8 +501,8 @@ fn resolves_uptime_timestamps_to_unix_nanoseconds() {
     let tmpl = TemplateRecord::from_fields(
         600,
         vec![
-            field(IE_FLOW_START_SYS_UP_TIME, 4),
-            field(IE_FLOW_END_SYS_UP_TIME, 4),
+            field(elements::FLOW_START_SYS_UP_TIME, 4),
+            field(elements::FLOW_END_SYS_UP_TIME, 4),
         ],
     );
     let mut rec = Vec::new();
@@ -527,10 +530,10 @@ fn normalizes_all_ipfix_absolute_time_units() {
     let tmpl = TemplateRecord::from_fields(
         601,
         vec![
-            field(IE_FLOW_START_SECONDS, 4),
-            field(IE_FLOW_END_MILLISECONDS, 8),
-            field(IE_FLOW_START_NANOSECONDS, 8),
-            field(IE_FLOW_END_MICROSECONDS, 8),
+            field(elements::FLOW_START_SECONDS, 4),
+            field(elements::FLOW_END_MILLISECONDS, 8),
+            field(elements::FLOW_START_NANOSECONDS, 8),
+            field(elements::FLOW_END_MICROSECONDS, 8),
         ],
     );
     let mut rec = Vec::new();
@@ -586,10 +589,10 @@ fn sampling_prefers_ie34_over_ie50_and_305() {
     // Scope + samplingPacketInterval/Space (305/306) + samplerRandomInterval (50)
     // + samplingInterval (34); IE 34 wins.
     let template = options_template(&[
-        field(IE_SAMPLING_PACKET_INTERVAL, 4),
-        field(IE_SAMPLING_PACKET_SPACE, 4),
-        field(IE_SAMPLER_RANDOM_INTERVAL, 4),
-        field(IE_SAMPLING_INTERVAL, 4),
+        field(elements::SAMPLING_PACKET_INTERVAL, 4),
+        field(elements::SAMPLING_PACKET_SPACE, 4),
+        field(elements::SAMPLER_RANDOM_INTERVAL, 4),
+        field(elements::SAMPLING_INTERVAL, 4),
     ]);
     let mut record = Vec::new();
     record.extend_from_slice(&7u32.to_be_bytes()); // scope value (observationDomainId)
@@ -606,7 +609,7 @@ fn sampling_prefers_ie34_over_ie50_and_305() {
 
 #[test]
 fn sampler_random_interval_is_ie50() {
-    let template = options_template(&[field(IE_SAMPLER_RANDOM_INTERVAL, 2)]);
+    let template = options_template(&[field(elements::SAMPLER_RANDOM_INTERVAL, 2)]);
     let mut record = Vec::new();
     record.extend_from_slice(&7u32.to_be_bytes());
     record.extend_from_slice(&256u16.to_be_bytes());
@@ -620,8 +623,8 @@ fn sampler_random_interval_is_ie50() {
 fn count_based_sampling_ratio_keeps_interval_and_space() {
     // 1 packet kept then 999 skipped per cycle => 1000/1.
     let template = options_template(&[
-        field(IE_SAMPLING_PACKET_INTERVAL, 4),
-        field(IE_SAMPLING_PACKET_SPACE, 4),
+        field(elements::SAMPLING_PACKET_INTERVAL, 4),
+        field(elements::SAMPLING_PACKET_SPACE, 4),
     ]);
     let mut record = Vec::new();
     record.extend_from_slice(&7u32.to_be_bytes());
@@ -647,7 +650,7 @@ fn count_based_sampling_ratio_keeps_interval_and_space() {
 fn count_based_sampling_requires_both_interval_and_space() {
     // samplingPacketInterval (IE 305) alone is ambiguous without the space, so
     // it is not treated as a sampling advertisement.
-    let template = options_template(&[field(IE_SAMPLING_PACKET_INTERVAL, 4)]);
+    let template = options_template(&[field(elements::SAMPLING_PACKET_INTERVAL, 4)]);
     let mut record = Vec::new();
     record.extend_from_slice(&7u32.to_be_bytes());
     record.extend_from_slice(&2u32.to_be_bytes());
@@ -658,8 +661,10 @@ fn count_based_sampling_requires_both_interval_and_space() {
 fn sampler_id_option_field_disambiguates_a_shared_scope() {
     // Two records under the same (observationDomainId) scope but different
     // flowSamplerId (IE 48) values must select distinct samplers.
-    let template =
-        options_template(&[field(IE_FLOW_SAMPLER_ID, 1), field(IE_SAMPLING_INTERVAL, 4)]);
+    let template = options_template(&[
+        field(elements::SAMPLER_ID, 1),
+        field(elements::SAMPLING_INTERVAL, 4),
+    ]);
     let build = |sampler_id: u8, interval: u32| {
         let mut record = 7u32.to_be_bytes().to_vec();
         record.push(sampler_id);
@@ -681,9 +686,9 @@ fn selector_id_takes_precedence_over_flow_sampler_id() {
     // A record carrying both IE 302 and IE 48 resolves to the selectorId, and a
     // flow decoded the same way (below) agrees, so the two match.
     let template = options_template(&[
-        field(IE_FLOW_SAMPLER_ID, 4),
-        field(IE_SELECTOR_ID, 4),
-        field(IE_SAMPLING_INTERVAL, 4),
+        field(elements::SAMPLER_ID, 4),
+        field(elements::SELECTOR_ID, 4),
+        field(elements::SAMPLING_INTERVAL, 4),
     ]);
     let mut record = 7u32.to_be_bytes().to_vec();
     record.extend_from_slice(&5u32.to_be_bytes()); // flowSamplerId
@@ -702,7 +707,7 @@ fn unmatched_scoped_rate_is_rejected() {
         let template = TemplateRecord::from_options_fields(
             260,
             1,
-            vec![field(scope_type, 4), field(IE_SAMPLING_INTERVAL, 4)],
+            vec![field(scope_type, 4), field(elements::SAMPLING_INTERVAL, 4)],
         );
         let mut record = 3u32.to_be_bytes().to_vec();
         record.extend_from_slice(&1000u32.to_be_bytes());
@@ -718,7 +723,7 @@ fn domain_level_scopes_yield_the_domain_sampler() {
         let template = TemplateRecord::from_options_fields(
             260,
             1,
-            vec![field(scope_type, 4), field(IE_SAMPLING_INTERVAL, 4)],
+            vec![field(scope_type, 4), field(elements::SAMPLING_INTERVAL, 4)],
         );
         let mut record = 3u32.to_be_bytes().to_vec();
         record.extend_from_slice(&1000u32.to_be_bytes());
@@ -736,8 +741,8 @@ fn selector_makes_a_finer_scope_attributable() {
         1,
         vec![
             field(10, 4),
-            field(IE_FLOW_SAMPLER_ID, 1),
-            field(IE_SAMPLING_INTERVAL, 4),
+            field(elements::SAMPLER_ID, 1),
+            field(elements::SAMPLING_INTERVAL, 4),
         ],
     );
     let mut record = 3u32.to_be_bytes().to_vec();
@@ -753,7 +758,10 @@ fn flow_record_decodes_its_sampler_selector() {
     // its sampler; selectorId (IE 302) wins when both are present.
     let sampled = TemplateRecord::from_fields(
         256,
-        vec![field(IE_OCTET_DELTA_COUNT, 4), field(IE_FLOW_SAMPLER_ID, 1)],
+        vec![
+            field(elements::OCTET_DELTA_COUNT, 4),
+            field(elements::SAMPLER_ID, 1),
+        ],
     );
     let mut record = 1500u32.to_be_bytes().to_vec();
     record.push(3);
@@ -762,7 +770,10 @@ fn flow_record_decodes_its_sampler_selector() {
 
     let both = TemplateRecord::from_fields(
         256,
-        vec![field(IE_FLOW_SAMPLER_ID, 1), field(IE_SELECTOR_ID, 2)],
+        vec![
+            field(elements::SAMPLER_ID, 1),
+            field(elements::SELECTOR_ID, 2),
+        ],
     );
     let (fields, _) = FlowFields::from_record_sized(&both, &[3, 0, 9]).unwrap();
     assert_eq!(fields.sampler, SamplerSelector::Selector(9));
@@ -771,7 +782,7 @@ fn flow_record_decodes_its_sampler_selector() {
 #[test]
 fn sampling_ignores_enterprise_zero_and_short_records() {
     // A zero interval carries no scaling information and is rejected.
-    let zero = options_template(&[field(IE_SAMPLING_INTERVAL, 4)]);
+    let zero = options_template(&[field(elements::SAMPLING_INTERVAL, 4)]);
     let mut record = Vec::new();
     record.extend_from_slice(&7u32.to_be_bytes());
     record.extend_from_slice(&0u32.to_be_bytes());
@@ -779,7 +790,7 @@ fn sampling_ignores_enterprise_zero_and_short_records() {
 
     // An enterprise-specific element that merely reuses id 34 is not IANA IE 34.
     let enterprise_field = TemplateField {
-        type_id: IE_SAMPLING_INTERVAL,
+        type_id: elements::SAMPLING_INTERVAL,
         length: 4,
         enterprise_number: Some(9),
     };
@@ -790,7 +801,7 @@ fn sampling_ignores_enterprise_zero_and_short_records() {
     assert_eq!(sampling_from_options_record(&enterprise, &record), None);
 
     // A record shorter than the template requires yields nothing.
-    let template = options_template(&[field(IE_SAMPLING_INTERVAL, 4)]);
+    let template = options_template(&[field(elements::SAMPLING_INTERVAL, 4)]);
     assert_eq!(
         sampling_from_options_record(&template, &[0, 0, 0, 7, 0, 0]),
         None

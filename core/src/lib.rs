@@ -54,6 +54,8 @@
 pub mod cache;
 /// Exporter clock tracking and skew validation.
 pub mod clock;
+/// IANA IPFIX Information Element registry.
+pub mod elements;
 /// Template definitions and protocol versions.
 pub mod parser;
 /// Flow record representation, field bitmasks, and metadata.

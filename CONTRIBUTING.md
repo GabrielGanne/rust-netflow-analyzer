@@ -11,6 +11,7 @@ Thank you for your interest in contributing to `rust-netflow-analyzer`! This doc
 - **Rust**: Version **1.82** or newer (stable toolchain recommended).
 - **C/C++ Toolchain**: `gcc` or `clang`, `g++`, and `make` (required to run the C integration and ABI smoke tests).
 - **cargo-deny**: `cargo install cargo-deny` (requires Rust 1.88+ or prebuilt binary; required for dependency policy and security checks).
+- **Python 3** and **rustfmt**: `./tools/test.sh` runs `tools/gen-ipfix-elements.py --check`, which formats the generated IANA element table with `rustfmt`; `make iana-check` / `make iana-update` also need network access to iana.org.
 - **cbindgen** (optional, required only when modifying FFI types): `cargo install cbindgen`.
 
 ### Clone and Build

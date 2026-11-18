@@ -1,0 +1,11 @@
+Value,Description,Reference
+0,default,[RFC 5610]
+1,quantity,[RFC 5610]
+2,totalCounter,[RFC 5610]
+3,deltaCounter,[RFC 5610]
+4,identifier,[RFC 5610]
+5,flags,[RFC 5610]
+6,list,[RFC 6313]
+7,snmpCounter,[RFC 8038]
+8,snmpGauge,[RFC 8038]
+9-255,Unassigned,

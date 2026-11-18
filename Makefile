@@ -3,7 +3,7 @@
 CARGO  ?= cargo
 HEADER := ffi/include/netflow-analyzer.h
 
-.PHONY: all build release test check header c-example bench fuzz sanitize clean deny install uninstall
+.PHONY: all build release test check header c-example bench fuzz sanitize clean deny install uninstall elements-table iana-check iana-update
 
 all: build
 
@@ -39,6 +39,19 @@ c-example: release
 
 bench:
 	./tools/bench.sh
+
+# Regenerate core/src/elements/generated.rs from the vendored registries in data/iana/.
+elements-table:
+	./tools/gen-ipfix-elements.py
+
+# Compare the vendored IANA IPFIX registries with iana.org (requires network).
+iana-check:
+	./tools/sync-iana-ipfix.py --check
+
+# Refresh the vendored IANA IPFIX registries and regenerate the element table.
+iana-update:
+	./tools/sync-iana-ipfix.py --update
+	./tools/gen-ipfix-elements.py
 
 # Run every fuzz target for FUZZ_SECONDS each (requires cargo-fuzz and the
 # nightly toolchain pinned in fuzz/rust-toolchain.toml).

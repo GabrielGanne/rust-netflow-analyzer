@@ -4,53 +4,10 @@
 
 use std::ops::{Deref, DerefMut};
 
+use crate::elements;
 use crate::parser::{TemplateRecord, V5_RECORD_LEN, VARIABLE_LENGTH};
 use crate::sampling::{SamplerSelector, SamplingRatio};
 use crate::scope::{ExporterKey, Scope};
-
-// --- IANA Information Element identifiers we normalize into the FlowRecord ---
-// Reference: https://www.iana.org/assignments/ipfix/ipfix.xhtml
-const IE_OCTET_DELTA_COUNT: u16 = 1;
-const IE_PACKET_DELTA_COUNT: u16 = 2;
-const IE_PROTOCOL_IDENTIFIER: u16 = 4;
-const IE_IP_CLASS_OF_SERVICE: u16 = 5;
-const IE_TCP_CONTROL_BITS: u16 = 6;
-const IE_SOURCE_TRANSPORT_PORT: u16 = 7;
-const IE_SOURCE_IPV4_ADDRESS: u16 = 8;
-const IE_INGRESS_INTERFACE: u16 = 10;
-const IE_DESTINATION_TRANSPORT_PORT: u16 = 11;
-const IE_DESTINATION_IPV4_ADDRESS: u16 = 12;
-const IE_EGRESS_INTERFACE: u16 = 14;
-const IE_SOURCE_IPV6_ADDRESS: u16 = 27;
-const IE_DESTINATION_IPV6_ADDRESS: u16 = 28;
-const IE_ICMP_TYPE_CODE_IPV4: u16 = 32;
-const IE_SOURCE_MAC_ADDRESS: u16 = 56;
-const IE_VLAN_ID: u16 = 58;
-const IE_DESTINATION_MAC_ADDRESS: u16 = 80;
-const IE_OCTET_TOTAL_COUNT: u16 = 85;
-const IE_PACKET_TOTAL_COUNT: u16 = 86;
-const IE_POST_IP_CLASS_OF_SERVICE: u16 = 55;
-const IE_POST_IP_DIFF_SERV_CODE_POINT: u16 = 98;
-const IE_IP_DIFF_SERV_CODE_POINT: u16 = 195;
-const IE_ICMP_TYPE_CODE_IPV6: u16 = 139;
-const IE_FLOW_ID: u16 = 148;
-const IE_ICMP_TYPE_IPV4: u16 = 176;
-const IE_ICMP_CODE_IPV4: u16 = 177;
-const IE_ICMP_TYPE_IPV6: u16 = 178;
-const IE_ICMP_CODE_IPV6: u16 = 179;
-const IE_FLOW_END_SYS_UP_TIME: u16 = 21;
-const IE_FLOW_START_SYS_UP_TIME: u16 = 22;
-const IE_FLOW_START_SECONDS: u16 = 150;
-const IE_FLOW_END_SECONDS: u16 = 151;
-const IE_FLOW_START_MILLISECONDS: u16 = 152;
-const IE_FLOW_END_MILLISECONDS: u16 = 153;
-const IE_FLOW_START_MICROSECONDS: u16 = 154;
-const IE_FLOW_END_MICROSECONDS: u16 = 155;
-const IE_FLOW_START_NANOSECONDS: u16 = 156;
-const IE_FLOW_END_NANOSECONDS: u16 = 157;
-const IE_FLOW_START_DELTA_MICROSECONDS: u16 = 158;
-const IE_FLOW_END_DELTA_MICROSECONDS: u16 = 159;
-const IE_SYSTEM_INIT_TIME_MILLISECONDS: u16 = 160;
 
 // --- Sampling information elements carried by options data records ---
 // Interpreted from options records rather than flow records (see
@@ -62,31 +19,23 @@ const IE_SYSTEM_INIT_TIME_MILLISECONDS: u16 = 160;
 // selected per cycle) and `samplingPacketSpace` (IE 306, packets skipped per
 // cycle) yield the rate `(interval + space) / interval`.
 //
-// `flowSamplerId` (IE 48) and `selectorId` (IE 302) identify *which* sampler an
+// `samplerId` (IE 48) and `selectorId` (IE 302) identify *which* sampler an
 // options record configures when the option scope itself is shared (e.g. a
 // system- or domain-wide scope); they are folded into the sampler identity.
-const IE_SAMPLING_INTERVAL: u16 = 34;
-const IE_FLOW_SAMPLER_ID: u16 = 48;
-const IE_SAMPLER_RANDOM_INTERVAL: u16 = 50;
-const IE_SAMPLING_PACKET_INTERVAL: u16 = 305;
-const IE_SAMPLING_PACKET_SPACE: u16 = 306;
-const IE_SELECTOR_ID: u16 = 302;
 
 // Option scopes that cover a whole observation domain, plus the sampler
 // selectors a flow can carry. Any other scope (interface, line card, cache,
 // template, enterprise-specific, …) is finer than a flow can be matched to.
-// NetFlow v9 scope type 1 is `System`; the rest are IPFIX IEs:
-// exporterIPv4Address (130), exporterIPv6Address (131), meteringProcessId
-// (143), exportingProcessId (144), and observationDomainId (149).
+// NetFlow v9 scope type 1 is `System`; the rest are IPFIX IEs.
 const DOMAIN_OR_SELECTOR_SCOPES: [u16; 8] = [
     1,
-    130,
-    131,
-    143,
-    144,
-    149,
-    IE_FLOW_SAMPLER_ID,
-    IE_SELECTOR_ID,
+    elements::EXPORTER_IPV4_ADDRESS,
+    elements::EXPORTER_IPV6_ADDRESS,
+    elements::METERING_PROCESS_ID,
+    elements::EXPORTING_PROCESS_ID,
+    elements::OBSERVATION_DOMAIN_ID,
+    elements::SAMPLER_ID,
+    elements::SELECTOR_ID,
 ];
 
 const NS_PER_SECOND: u64 = 1_000_000_000;
@@ -262,7 +211,7 @@ pub struct FlowFields {
     /// Bitmask of the metadata fields above that were actually decoded. See
     /// [`presence`] for the individual bits.
     pub present: u32,
-    /// Which sampler *this record* was produced by (`flowSamplerId` IE 48 /
+    /// Which sampler *this record* was produced by (`samplerId` IE 48 /
     /// `selectorId` IE 302), used only during decoding to look up the sampling
     /// ratio to scale the counters by. It is internal and transient: after a
     /// record is folded into an aggregate flow it is not meaningful (records
@@ -413,61 +362,61 @@ impl FlowFields {
 
     fn apply_element(&mut self, type_id: u16, raw: &[u8]) {
         match type_id {
-            IE_SOURCE_IPV4_ADDRESS => {
+            elements::SOURCE_IPV4_ADDRESS => {
                 copy_ipv4(&mut self.src_ip, raw);
                 self.set_ip_version(4);
                 self.present |= presence::SRC_IP;
             }
-            IE_DESTINATION_IPV4_ADDRESS => {
+            elements::DESTINATION_IPV4_ADDRESS => {
                 copy_ipv4(&mut self.dst_ip, raw);
                 self.set_ip_version(4);
                 self.present |= presence::DST_IP;
             }
-            IE_SOURCE_IPV6_ADDRESS => {
+            elements::SOURCE_IPV6_ADDRESS => {
                 copy_ipv6(&mut self.src_ip, raw);
                 self.set_ip_version(6);
                 self.present |= presence::SRC_IP;
             }
-            IE_DESTINATION_IPV6_ADDRESS => {
+            elements::DESTINATION_IPV6_ADDRESS => {
                 copy_ipv6(&mut self.dst_ip, raw);
                 self.set_ip_version(6);
                 self.present |= presence::DST_IP;
             }
-            IE_SOURCE_TRANSPORT_PORT => {
+            elements::SOURCE_TRANSPORT_PORT => {
                 self.src_port = read_be_u16(raw);
                 self.present |= presence::SRC_PORT;
             }
-            IE_DESTINATION_TRANSPORT_PORT => {
+            elements::DESTINATION_TRANSPORT_PORT => {
                 self.dst_port = read_be_u16(raw);
                 self.present |= presence::DST_PORT;
             }
-            IE_PROTOCOL_IDENTIFIER => {
+            elements::PROTOCOL_IDENTIFIER => {
                 self.proto = raw.first().copied().unwrap_or(0);
                 self.present |= presence::PROTO;
             }
-            IE_FLOW_ID => {
+            elements::FLOW_ID => {
                 self.flow_id = Some(read_be_uint(raw));
                 self.present |= presence::FLOW_ID;
             }
-            IE_INGRESS_INTERFACE => {
+            elements::INGRESS_INTERFACE => {
                 self.iface_in = read_be_uint(raw);
                 self.present |= presence::IFACE_IN;
             }
-            IE_EGRESS_INTERFACE => {
+            elements::EGRESS_INTERFACE => {
                 self.iface_out = read_be_uint(raw);
                 self.present |= presence::IFACE_OUT;
             }
-            IE_SOURCE_MAC_ADDRESS if copy_mac(&mut self.src_mac, raw) => {
+            elements::SOURCE_MAC_ADDRESS if copy_mac(&mut self.src_mac, raw) => {
                 self.present |= presence::SRC_MAC;
             }
-            IE_DESTINATION_MAC_ADDRESS if copy_mac(&mut self.dst_mac, raw) => {
+            elements::DESTINATION_MAC_ADDRESS if copy_mac(&mut self.dst_mac, raw) => {
                 self.present |= presence::DST_MAC;
             }
-            IE_TCP_CONTROL_BITS => {
+            elements::TCP_CONTROL_BITS => {
                 self.tcp_flags = read_be_uint(raw) as u16;
                 self.present |= presence::TCP_FLAGS;
             }
-            IE_VLAN_ID => {
+            elements::VLAN_ID => {
                 self.vlan_tag = read_be_u16(raw);
                 self.present |= presence::VLAN_TAG;
             }
@@ -476,42 +425,42 @@ impl FlowFields {
             // observed (pre-middlebox) values take precedence over the post
             // variants regardless of field order (a post value only fills in
             // if no DSCP was seen yet).
-            IE_IP_CLASS_OF_SERVICE => {
+            elements::IP_CLASS_OF_SERVICE => {
                 self.dscp = raw.first().copied().unwrap_or(0) >> 2;
                 self.present |= presence::DSCP;
             }
-            IE_IP_DIFF_SERV_CODE_POINT => {
+            elements::IP_DIFF_SERV_CODE_POINT => {
                 self.dscp = raw.first().copied().unwrap_or(0) & 0x3F;
                 self.present |= presence::DSCP;
             }
-            IE_POST_IP_CLASS_OF_SERVICE if self.present & presence::DSCP == 0 => {
+            elements::POST_IP_CLASS_OF_SERVICE if self.present & presence::DSCP == 0 => {
                 self.dscp = raw.first().copied().unwrap_or(0) >> 2;
                 self.present |= presence::DSCP;
             }
-            IE_POST_IP_DIFF_SERV_CODE_POINT if self.present & presence::DSCP == 0 => {
+            elements::POST_IP_DIFF_SERV_CODE_POINT if self.present & presence::DSCP == 0 => {
                 self.dscp = raw.first().copied().unwrap_or(0) & 0x3F;
                 self.present |= presence::DSCP;
             }
             // Combined type/code elements pack the type in the high byte.
-            IE_ICMP_TYPE_CODE_IPV4 | IE_ICMP_TYPE_CODE_IPV6 => {
+            elements::ICMP_TYPE_CODE_IPV4 | elements::ICMP_TYPE_CODE_IPV6 => {
                 let value = read_be_u16(raw);
                 self.icmp_type = (value >> 8) as u8;
                 self.icmp_code = value as u8;
                 self.present |= presence::ICMP_TYPE | presence::ICMP_CODE;
             }
-            IE_ICMP_TYPE_IPV4 | IE_ICMP_TYPE_IPV6 => {
+            elements::ICMP_TYPE_IPV4 | elements::ICMP_TYPE_IPV6 => {
                 self.icmp_type = raw.first().copied().unwrap_or(0);
                 self.present |= presence::ICMP_TYPE;
             }
-            IE_ICMP_CODE_IPV4 | IE_ICMP_CODE_IPV6 => {
+            elements::ICMP_CODE_IPV4 | elements::ICMP_CODE_IPV6 => {
                 self.icmp_code = raw.first().copied().unwrap_or(0);
                 self.present |= presence::ICMP_CODE;
             }
             // Sampler selector: `selectorId` (302) takes precedence over
-            // `flowSamplerId` (48), matching the sampling cache's resolution, so
+            // `samplerId` (48), matching the sampling cache's resolution, so
             // this flow is scaled by the sampler that produced it.
-            IE_SELECTOR_ID => self.sampler = SamplerSelector::Selector(read_be_uint(raw)),
-            IE_FLOW_SAMPLER_ID if self.sampler == SamplerSelector::Domain => {
+            elements::SELECTOR_ID => self.sampler = SamplerSelector::Selector(read_be_uint(raw)),
+            elements::SAMPLER_ID if self.sampler == SamplerSelector::Domain => {
                 self.sampler = SamplerSelector::FlowSampler(read_be_uint(raw));
             }
             _ => {}
@@ -773,10 +722,10 @@ struct DecodedCounters {
 impl DecodedCounters {
     fn apply_element(&mut self, type_id: u16, raw: &[u8]) -> bool {
         match type_id {
-            IE_OCTET_DELTA_COUNT => self.bytes_delta = Some(read_be_uint(raw)),
-            IE_PACKET_DELTA_COUNT => self.packets_delta = Some(read_be_uint(raw)),
-            IE_OCTET_TOTAL_COUNT => self.bytes_total = Some(read_be_uint(raw)),
-            IE_PACKET_TOTAL_COUNT => self.packets_total = Some(read_be_uint(raw)),
+            elements::OCTET_DELTA_COUNT => self.bytes_delta = Some(read_be_uint(raw)),
+            elements::PACKET_DELTA_COUNT => self.packets_delta = Some(read_be_uint(raw)),
+            elements::OCTET_TOTAL_COUNT => self.bytes_total = Some(read_be_uint(raw)),
+            elements::PACKET_TOTAL_COUNT => self.packets_total = Some(read_be_uint(raw)),
             _ => return false,
         }
         true
@@ -815,21 +764,23 @@ impl DecodedTimestamps {
     fn apply_element(&mut self, type_id: u16, raw: &[u8]) -> bool {
         let value = read_be_uint(raw);
         match type_id {
-            IE_FLOW_START_SYS_UP_TIME => self.start_uptime_ms = Some(value as u32),
-            IE_FLOW_END_SYS_UP_TIME => self.end_uptime_ms = Some(value as u32),
-            IE_FLOW_START_SECONDS => self.set_start(value.saturating_mul(NS_PER_SECOND), 1),
-            IE_FLOW_END_SECONDS => self.set_end(value.saturating_mul(NS_PER_SECOND), 1),
-            IE_FLOW_START_MILLISECONDS => {
+            elements::FLOW_START_SYS_UP_TIME => self.start_uptime_ms = Some(value as u32),
+            elements::FLOW_END_SYS_UP_TIME => self.end_uptime_ms = Some(value as u32),
+            elements::FLOW_START_SECONDS => self.set_start(value.saturating_mul(NS_PER_SECOND), 1),
+            elements::FLOW_END_SECONDS => self.set_end(value.saturating_mul(NS_PER_SECOND), 1),
+            elements::FLOW_START_MILLISECONDS => {
                 self.set_start(value.saturating_mul(NS_PER_MILLISECOND), 2)
             }
-            IE_FLOW_END_MILLISECONDS => self.set_end(value.saturating_mul(NS_PER_MILLISECOND), 2),
-            IE_FLOW_START_MICROSECONDS => self.start_ntp = Some(value),
-            IE_FLOW_END_MICROSECONDS => self.end_ntp = Some(value),
-            IE_FLOW_START_NANOSECONDS => self.start_ntp = Some(value),
-            IE_FLOW_END_NANOSECONDS => self.end_ntp = Some(value),
-            IE_FLOW_START_DELTA_MICROSECONDS => self.start_delta_us = Some(value),
-            IE_FLOW_END_DELTA_MICROSECONDS => self.end_delta_us = Some(value),
-            IE_SYSTEM_INIT_TIME_MILLISECONDS => self.system_init_time_ms = Some(value),
+            elements::FLOW_END_MILLISECONDS => {
+                self.set_end(value.saturating_mul(NS_PER_MILLISECOND), 2)
+            }
+            elements::FLOW_START_MICROSECONDS => self.start_ntp = Some(value),
+            elements::FLOW_END_MICROSECONDS => self.end_ntp = Some(value),
+            elements::FLOW_START_NANOSECONDS => self.start_ntp = Some(value),
+            elements::FLOW_END_NANOSECONDS => self.end_ntp = Some(value),
+            elements::FLOW_START_DELTA_MICROSECONDS => self.start_delta_us = Some(value),
+            elements::FLOW_END_DELTA_MICROSECONDS => self.end_delta_us = Some(value),
+            elements::SYSTEM_INIT_TIME_MILLISECONDS => self.system_init_time_ms = Some(value),
             _ => return false,
         }
         true
@@ -990,8 +941,8 @@ fn walk_record_fields(
 /// A packet-sampling configuration interpreted from one options data record.
 ///
 /// A single observation domain can advertise several samplers (one per
-/// interface, per `flowSamplerId`, etc.). `selector` identifies which one — the
-/// `selectorId` (IE 302) or `flowSamplerId` (IE 48) the record carries, whether
+/// interface, per `samplerId`, etc.). `selector` identifies which one — the
+/// `selectorId` (IE 302) or `samplerId` (IE 48) the record carries, whether
 /// as a scope or an option field, or [`SamplerSelector::Domain`] when it carries
 /// neither. It is derived exactly as a flow record's selector, so decoded flows
 /// match the sampler that produced them (see `docs/exporter-identity.md`).
@@ -1017,7 +968,7 @@ pub struct SamplingObservation {
 /// are read only from the IANA registry (enterprise-specific elements merely
 /// reuse the numeric ids), and a record shorter than its template requires
 /// yields `None`. A rate scoped finer than the observation domain (per
-/// interface, line card, …) that carries no `selectorId`/`flowSamplerId`
+/// interface, line card, …) that carries no `selectorId`/`samplerId`
 /// cannot be matched to a flow and also yields `None`, rather than being
 /// applied domain-wide.
 pub fn sampling_from_options_record(
@@ -1051,20 +1002,24 @@ pub fn sampling_from_options_record(
             return;
         }
         match type_id {
-            // `selectorId` (302) wins over `flowSamplerId` (48); this must match
+            // `selectorId` (302) wins over `samplerId` (48); this must match
             // the precedence in `FlowFields::apply_element` so the two agree.
-            IE_SELECTOR_ID => selector = SamplerSelector::Selector(read_be_uint(raw)),
-            IE_FLOW_SAMPLER_ID if selector == SamplerSelector::Domain => {
+            elements::SELECTOR_ID => selector = SamplerSelector::Selector(read_be_uint(raw)),
+            elements::SAMPLER_ID if selector == SamplerSelector::Domain => {
                 selector = SamplerSelector::FlowSampler(read_be_uint(raw));
             }
-            IE_SAMPLING_INTERVAL if is_option_field => sampling_interval = Some(read_be_uint(raw)),
-            IE_SAMPLER_RANDOM_INTERVAL if is_option_field => {
+            elements::SAMPLING_INTERVAL if is_option_field => {
+                sampling_interval = Some(read_be_uint(raw))
+            }
+            elements::SAMPLER_RANDOM_INTERVAL if is_option_field => {
                 random_interval = Some(read_be_uint(raw))
             }
-            IE_SAMPLING_PACKET_INTERVAL if is_option_field => {
+            elements::SAMPLING_PACKET_INTERVAL if is_option_field => {
                 packet_interval = Some(read_be_uint(raw))
             }
-            IE_SAMPLING_PACKET_SPACE if is_option_field => packet_space = Some(read_be_uint(raw)),
+            elements::SAMPLING_PACKET_SPACE if is_option_field => {
+                packet_space = Some(read_be_uint(raw))
+            }
             _ => {}
         }
     })?;

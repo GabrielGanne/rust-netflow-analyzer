@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `elements` module generated from the vendored IANA IPFIX registries (`data/iana/`): an `elements::*` constant per Information Element and `elements::lookup` for its name, abstract data type, semantics, units, and status. `make iana-check` compares the snapshot with iana.org; `make iana-update` refreshes it and regenerates the table.
+
 ### Changed
+- The decoder's hand-written Information Element identifiers are replaced by the generated `elements` constants.
 - Documentation: the README is an overview that links to the docs and examples. Threading and lifecycle rules moved to `docs/architecture.md`, FFI error codes and panic handling to `ffi/README.md`, and input limits to `docs/deployment-hardening.md`.
 
 ## [0.3.0] - 2026-11-05

@@ -13,10 +13,21 @@ Run the full local gate:
 ./tools/test.sh
 ```
 
-That command checks formatting, runs debug and release tests for every
+That command checks formatting, verifies that the generated IANA element table
+matches the vendored registries in `data/iana/`, runs debug and release tests for every
 workspace target, runs documentation tests, runs Clippy with warnings denied,
 runs dependency policy checks (`cargo deny --locked check`), and builds/runs the
 C static-library smoke test.
+
+The table check requires Python 3 and `rustfmt`.
+
+Check the vendored IANA IPFIX registries against iana.org (network access,
+suitable for a scheduled CI job), or refresh them and regenerate the table:
+
+```sh
+make iana-check
+make iana-update
+```
 
 Run only the C integration test:
 

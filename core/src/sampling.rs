@@ -12,12 +12,12 @@
 //! under-count the real traffic and must be scaled back up.
 //!
 //! A single observation domain can advertise several samplers (for example one
-//! per interface or per `flowSamplerId`), each in its own options record. State
+//! per interface or per `samplerId`), each in its own options record. State
 //! is therefore keyed by `(exporter, scope, selector)` — the exporter/transport
 //! session, the protocol-tagged observation [`Scope`], and the sampler
 //! [`SamplerSelector`](crate::sampling::SamplerSelector) — so per-sampler rates do not overwrite one another (see
 //! `docs/exporter-identity.md`). The selector is exactly the identifier a flow
-//! record can also carry (`flowSamplerId` / `selectorId`), so a decoded flow can
+//! record can also carry (`samplerId` / `selectorId`), so a decoded flow can
 //! be matched back to the sampler that produced it. Absent any advertisement,
 //! callers use the neutral [`SamplingRatio::NONE`](crate::sampling::SamplingRatio::NONE).
 
@@ -31,7 +31,7 @@ use crate::scope::{ExporterKey, Scope};
 /// Identifies *which* sampler within an `(exporter, scope)` a record belongs to.
 ///
 /// It is derived identically from an options record and from a flow record so
-/// the two match: a flow's `selectorId` (IE 302) or `flowSamplerId` (IE 48)
+/// the two match: a flow's `selectorId` (IE 302) or `samplerId` (IE 48)
 /// selects the sampler advertised under the same value. `selectorId` takes
 /// precedence when a record carries both. A record that carries neither maps to
 /// [`SamplerSelector::Domain`], the single domain-wide sampler — the fallback
@@ -41,7 +41,7 @@ pub enum SamplerSelector {
     /// No per-sampler identifier: the single domain-wide sampler.
     #[default]
     Domain,
-    /// `flowSamplerId` (IE 48).
+    /// `samplerId` (IE 48).
     FlowSampler(u64),
     /// `selectorId` (IE 302).
     Selector(u64),
