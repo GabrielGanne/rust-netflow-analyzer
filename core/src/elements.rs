@@ -4,8 +4,9 @@
 
 //! The constants and the element table are generated from the IANA registry
 //! snapshot vendored in `data/iana/` (see `tools/gen-ipfix-elements.py`).
-//! Identifiers are the IANA element ids; NetFlow v9 field types share them for
-//! non-enterprise fields, except NetFlow v9 option scope types.
+//! Identifiers are the IANA element ids. NetFlow v9 field types share them
+//! only up to 127 (RFC 7012 sections 4 and 7.4); NetFlow v9 option scope
+//! types and higher v9 field types are vendor-defined and may differ.
 
 use std::ffi::CStr;
 

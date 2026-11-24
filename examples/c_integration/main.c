@@ -9,7 +9,7 @@
  * exercises the C API end to end:
  *   - fused decode + aggregation, flushed back through the flow callback;
  *   - capture replay with explicit timestamps and manual aging;
- *   - a decode-only context with a per-record callback;
+ *   - a decode-only context with per-record and per-field callbacks;
  *   - null and empty inputs.
  * Every emitted record's fields are checked. Build with the local Makefile.
  */
@@ -73,6 +73,25 @@ static void on_record(uint32_t observation_domain_id, const NetflowAnalyzerFlowR
     c->count++;
     c->domain = observation_domain_id;
     c->last = *rec;
+}
+
+/* Callback invoked once per data record on the field-level decode path. */
+static void on_data_record(const NetflowAnalyzerDataRecord *rec, void *user_data) {
+    unsigned *count = (unsigned *)user_data;
+    (*count)++;
+    CHECK(rec->template_id == 256 && rec->flags == 0);
+    CHECK(rec->observation_domain == 42 && rec->scope_protocol == NETFLOW_ANALYZER_SCOPE_V9);
+    CHECK(rec->field_count == 7);
+    if (rec->field_count != 7) {
+        return;
+    }
+    const NetflowAnalyzerField *bytes = &rec->fields[0];
+    CHECK(bytes->element_id == 1 && bytes->value_length == 4 && bytes->flags == 0);
+    CHECK(bytes->name != NULL && strcmp(bytes->name, "octetDeltaCount") == 0);
+    CHECK(bytes->units != NULL && strcmp(bytes->units, "octets") == 0);
+    CHECK(bytes->value[3] == (1500 & 0xff));
+    printf("[field] %s = %u bytes (type %u)\n", bytes->name, bytes->value_length,
+           bytes->data_type);
 }
 
 /* Builds a NetFlow v9 packet: header + template FlowSet + data FlowSet. */
@@ -229,8 +248,14 @@ static void decode_only(const uint8_t *packet, uint32_t len) {
     CHECK(netflow_analyzer_age_at(ctx, UINT64_MAX) == 0);
     netflow_analyzer_flush(ctx);
 
+    static const uint8_t exporter[16] = {0};
+    unsigned data_records = 0;
+    CHECK(netflow_analyzer_decode_fields_from_addr_at(ctx, exporter, packet, len, EXPORT_TIME_NS,
+                                                      on_data_record, &data_records) == 1);
+    CHECK(data_records == 1);
+
     NetflowAnalyzerStats stats = netflow_analyzer_get_stats(ctx);
-    CHECK(stats.data_records_processed == 1);
+    CHECK(stats.data_records_processed == 2);
     CHECK(stats.active_flows == 0 && stats.flows_output == 0);
 
     netflow_analyzer_destroy(ctx);

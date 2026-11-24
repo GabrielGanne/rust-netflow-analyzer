@@ -37,7 +37,32 @@
  * [`netflow_analyzer_abi_version`] at runtime to detect a header/library
  * mismatch before using the API.
  */
-#define NETFLOW_ANALYZER_ABI_VERSION 4
+#define NETFLOW_ANALYZER_ABI_VERSION 5
+
+/**
+ * The field's element is enterprise specific (`enterprise_number` is valid).
+ */
+#define NETFLOW_ANALYZER_FIELD_ENTERPRISE (1 << 0)
+
+/**
+ * The field is part of an option scope.
+ */
+#define NETFLOW_ANALYZER_FIELD_SCOPE (1 << 1)
+
+/**
+ * The field's element is deprecated in the IANA registry.
+ */
+#define NETFLOW_ANALYZER_FIELD_DEPRECATED (1 << 2)
+
+/**
+ * `data_type` / `semantics` value for an unknown element or unspecified semantics.
+ */
+#define NETFLOW_ANALYZER_FIELD_UNKNOWN 255
+
+/**
+ * The record is an options data record (exporter metadata, not a flow).
+ */
+#define NETFLOW_ANALYZER_DATA_RECORD_OPTIONS (1 << 0)
 
 /**
  * Flow ID was present in the record.
@@ -495,6 +520,130 @@ typedef void (*NetflowAnalyzerRecordCallback)(uint32_t observation_domain_id,
                                               const NetflowAnalyzerFlowRecord *record,
                                               void *user_data);
 
+/**
+ * One field of a [`NetflowAnalyzerDataRecord`]. Added in ABI version 5.
+ *
+ * `name` and `units` point to static NUL-terminated strings, or are null when
+ * the element is not in the IANA registry snapshot (unassigned, enterprise
+ * specific, a NetFlow v9 scope type, or a NetFlow v9 field type above 127,
+ * whose meaning is vendor-defined) or has no units. `value` is borrowed
+ * from the packet and valid only for the duration of the callback; it is
+ * non-null but must not be dereferenced when `value_length` is 0.
+ */
+typedef struct {
+    /**
+     * Raw value bytes, without any IPFIX variable-length prefix.
+     */
+    const uint8_t *value;
+    /**
+     * IANA element name, or null when unknown.
+     */
+    const char *name;
+    /**
+     * IANA units, or null when unknown or unspecified.
+     */
+    const char *units;
+    /**
+     * Private Enterprise Number; meaningful only with
+     * `NETFLOW_ANALYZER_FIELD_ENTERPRISE`.
+     */
+    uint32_t enterprise_number;
+    /**
+     * Information element identifier, or the NetFlow v9 scope type for a v9
+     * option scope field.
+     */
+    uint16_t element_id;
+    /**
+     * Length of `value` in bytes.
+     */
+    uint16_t value_length;
+    /**
+     * `NETFLOW_ANALYZER_FIELD_*` flags.
+     */
+    uint8_t flags;
+    /**
+     * IANA abstract data type value (RFC 7012), or
+     * `NETFLOW_ANALYZER_FIELD_UNKNOWN`.
+     */
+    uint8_t data_type;
+    /**
+     * IANA data type semantics value (RFC 7012), or
+     * `NETFLOW_ANALYZER_FIELD_UNKNOWN` when unknown or unspecified.
+     */
+    uint8_t semantics;
+    /**
+     * Reserved for future fields. Always zero today.
+     */
+    uint8_t reserved[5];
+} NetflowAnalyzerField;
+
+/**
+ * One NetFlow v9 or IPFIX data record delivered to a
+ * [`NetflowAnalyzerDataRecordCallback`]. Added in ABI version 5.
+ */
+typedef struct {
+    /**
+     * `field_count` fields in template order, valid only for the duration of
+     * the callback.
+     */
+    const NetflowAnalyzerField *fields;
+    /**
+     * Number of entries in `fields`.
+     */
+    uint32_t field_count;
+    /**
+     * Observation domain (v9 `source_id` / IPFIX domain).
+     */
+    uint32_t observation_domain;
+    /**
+     * Exporter key, low 64 bits.
+     */
+    uint64_t exporter_key;
+    /**
+     * Exporter key, high 64 bits.
+     */
+    uint64_t exporter_key_hi;
+    /**
+     * Identifier of the template describing this record.
+     */
+    uint16_t template_id;
+    /**
+     * Protocol discriminator (`NETFLOW_ANALYZER_SCOPE_*`).
+     */
+    uint8_t scope_protocol;
+    /**
+     * `NETFLOW_ANALYZER_DATA_RECORD_*` flags.
+     */
+    uint8_t flags;
+    /**
+     * Reserved for future fields. Always zero today.
+     */
+    uint32_t reserved_u32;
+    /**
+     * Reserved for future fields. Always zero today.
+     */
+    uint64_t reserved[4];
+} NetflowAnalyzerDataRecord;
+
+/**
+ * C-compatible callback invoked once per data record by
+ * `netflow_analyzer_decode_fields_from_addr_at`. It follows the same contract
+ * as [`NetflowAnalyzerRecordCallback`]:
+ *
+ * - Thread: it runs synchronously on the thread that called
+ *   `netflow_analyzer_decode_fields_from_addr_at`, never the aging thread.
+ * - Lifetime: `record`, its `fields` array, and every `value`, `name`, and
+ *   `units` pointer are borrowed for the duration of the call only. Copy out
+ *   anything you need to retain; never store the pointers.
+ * - Reentrancy and duration: no internal cache lock is held while it runs,
+ *   so calling back into the engine does not deadlock. Do **not** purge the
+ *   exporter being decoded from within it (the enclosing call keeps walking
+ *   later Sets and can repopulate that key's state), do **not** call
+ *   `netflow_analyzer_destroy`, and return promptly without blocking.
+ */
+typedef void (*NetflowAnalyzerDataRecordCallback)(const NetflowAnalyzerDataRecord *record,
+                                                  void *user_data);
+
 
 
 #ifdef __cplusplus
@@ -765,6 +914,36 @@ int32_t netflow_analyzer_decode_packet_from_addr_at(const NetflowAnalyzerContext
                                                     uint32_t length,
                                                     uint64_t receipt_time_ns,
                                                     NetflowAnalyzerRecordCallback callback,
+                                                    void *user_data);
+
+/**
+ * Field-level decode-only entry point: delivers every NetFlow v9 and IPFIX
+ * data record, flow and options alike, with all of its fields, including
+ * unknown and enterprise-specific ones, and their IANA metadata. NetFlow v5
+ * records have no template and are not delivered. Values are raw exporter
+ * bytes; sampling is not applied. Template, clock, and sampling state is
+ * retained per exporter and the flow cache is never touched, so any context
+ * can be used. Statistics are updated as on the other entry points: flow
+ * records, NetFlow v5 included, count in `data_records_processed` and options
+ * records in `options_records_processed`, so the return value matches neither
+ * counter, and decoding a packet through several entry points counts its
+ * records again. Added in ABI version 5.
+ *
+ * Returns the number of records delivered to `callback`, options records
+ * included (so `0` for a NetFlow v5 packet), `-1` on a null argument, `-2` on a malformed packet, `-3` when
+ * the clock check drops the packet, and `-4` on an internal error.
+ *
+ * # Safety
+ * `ctx` must be null or a valid context pointer; `exporter_key` must be null
+ * or point to 16 readable bytes; `packet_bytes` must be null or point to
+ * `length` readable bytes.
+ */
+int32_t netflow_analyzer_decode_fields_from_addr_at(const NetflowAnalyzerContext *ctx,
+                                                    const uint8_t *exporter_key,
+                                                    const uint8_t *packet_bytes,
+                                                    uint32_t length,
+                                                    uint64_t receipt_time_ns,
+                                                    NetflowAnalyzerDataRecordCallback callback,
                                                     void *user_data);
 
 /**

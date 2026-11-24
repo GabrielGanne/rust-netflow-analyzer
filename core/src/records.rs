@@ -908,10 +908,10 @@ fn ntp_to_unix_ns(value: u64, context: Option<RecordTimeContext>) -> u64 {
 /// Both flow decoding ([`FlowFields::from_record_sized_at`]) and options-record
 /// interpretation ([`sampling_interval_from_options_record`]) share this walk so
 /// the on-wire framing is parsed in exactly one place.
-fn walk_record_fields(
+fn walk_record_fields<'r>(
     template: &TemplateRecord,
-    record: &[u8],
-    mut visit: impl FnMut(u16, Option<u32>, &[u8]),
+    record: &'r [u8],
+    mut visit: impl FnMut(u16, Option<u32>, &'r [u8]),
 ) -> Option<usize> {
     let mut offset: usize = 0;
     for field in &template.fields {
@@ -936,6 +936,124 @@ fn walk_record_fields(
         offset = end;
     }
     Some(offset)
+}
+
+/// One data record as laid out by its template, borrowed from the packet.
+///
+/// Delivered by [`crate::FlowContext::decode_fields_from_at`] for flow and
+/// options data records alike, so every field can be inspected, including
+/// unknown and enterprise-specific ones that [`FlowFields`] does not normalize.
+#[derive(Debug, Clone, Copy)]
+pub struct DataRecord<'a> {
+    template: &'a TemplateRecord,
+    bytes: &'a [u8],
+    scope: Scope,
+}
+
+impl<'a> DataRecord<'a> {
+    pub(crate) fn new(template: &'a TemplateRecord, bytes: &'a [u8], scope: Scope) -> Self {
+        Self {
+            template,
+            bytes,
+            scope,
+        }
+    }
+
+    /// Identifier of the template describing this record.
+    pub fn template_id(&self) -> u16 {
+        self.template.template_id
+    }
+
+    /// `true` for an options data record (exporter metadata, not a flow).
+    pub fn is_options(&self) -> bool {
+        self.template.is_options
+    }
+
+    /// Number of fields in the record, as described by its template.
+    pub fn field_count(&self) -> usize {
+        self.template.fields.len()
+    }
+
+    /// Raw record bytes.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Visits every field in template order.
+    pub fn for_each_field(&self, mut visit: impl FnMut(&Field<'a>)) {
+        let scope_fields = usize::from(self.template.scope_field_count);
+        let v9 = matches!(self.scope, Scope::V9Domain(_));
+        let mut index = 0usize;
+        walk_record_fields(
+            self.template,
+            self.bytes,
+            |element_id, enterprise_number, value| {
+                visit(&Field {
+                    element_id,
+                    enterprise_number,
+                    value,
+                    is_scope: index < scope_fields,
+                    v9,
+                });
+                index += 1;
+            },
+        );
+    }
+}
+
+/// Highest NetFlow v9 field type known to share its IANA element's meaning.
+///
+/// RFC 7012 sections 4 and 7.4 keep IANA ids 1-127 compatible with NetFlow v9
+/// field types. Above 127, vendors assign v9 field types independently of
+/// IANA: Cisco exports 444 as `V9_AS_PATH` where IANA defines
+/// `mibObjectValueRow`. Within 1-127, RFC 3954 section 8 reserved 25, 26,
+/// 43-45, 51-54, and 65-69 for proprietary field types before IANA assigned
+/// most of them, so a v9 exporter may still use those with another meaning.
+const NETFLOW_V9_COMPATIBLE_MAX: u16 = 127;
+
+/// One field of a [`DataRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Field<'a> {
+    element_id: u16,
+    enterprise_number: Option<u32>,
+    value: &'a [u8],
+    is_scope: bool,
+    v9: bool,
+}
+
+impl<'a> Field<'a> {
+    /// Information element identifier, or the NetFlow v9 scope type for a v9
+    /// option scope field.
+    pub fn element_id(&self) -> u16 {
+        self.element_id
+    }
+
+    /// Private Enterprise Number of an enterprise-specific element.
+    pub fn enterprise_number(&self) -> Option<u32> {
+        self.enterprise_number
+    }
+
+    /// Raw value bytes, without any variable-length prefix.
+    pub fn value(&self) -> &'a [u8] {
+        self.value
+    }
+
+    /// `true` for an option scope field.
+    pub fn is_scope(&self) -> bool {
+        self.is_scope
+    }
+
+    /// IANA metadata for this field, or `None` for enterprise-specific
+    /// elements, NetFlow v9 scope types, NetFlow v9 field types above 127, and
+    /// elements unassigned in the vendored registry.
+    pub fn element(&self) -> Option<&'static elements::InformationElement> {
+        if self.enterprise_number.is_some()
+            || (self.v9 && (self.is_scope || self.element_id > NETFLOW_V9_COMPATIBLE_MAX))
+        {
+            return None;
+        }
+        elements::lookup(self.element_id)
+    }
 }
 
 /// A packet-sampling configuration interpreted from one options data record.

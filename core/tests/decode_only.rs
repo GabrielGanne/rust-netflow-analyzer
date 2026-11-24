@@ -9,9 +9,10 @@
 
 mod common;
 
-use common::{sample_v5_packet, sample_v9_packet, Builder};
+use common::{flowset, ipfix_header, packet, sample_v5_packet, sample_v9_packet, Builder};
+use netflow_analyzer_core::elements;
 use netflow_analyzer_core::records::FlowFields;
-use netflow_analyzer_core::FlowContext;
+use netflow_analyzer_core::{FlowContext, Scope, SINGLE_EXPORTER};
 
 #[test]
 fn decode_emits_per_record_without_caching() {
@@ -116,4 +117,246 @@ fn decode_counts_options_records_but_never_emits_them() {
     assert_eq!(emitted, 0, "sink is never called for options data");
     assert_eq!(ctx.stats().options_records_processed, 1);
     assert_eq!(ctx.active_flows(), 0);
+}
+
+type VisitedField = (u16, Option<u32>, Vec<u8>, bool, Option<&'static str>);
+type VisitedRecord = (Scope, u16, bool, Vec<VisitedField>);
+
+fn visit_fields(ctx: &FlowContext, bytes: &[u8]) -> (usize, Vec<VisitedRecord>) {
+    let mut records = Vec::new();
+    let decoded = ctx
+        .decode_fields_from_at(
+            SINGLE_EXPORTER,
+            bytes,
+            1_700_000_000_000_000_000,
+            &mut |_, scope, record| {
+                let mut fields = Vec::new();
+                record.for_each_field(|field| {
+                    fields.push((
+                        field.element_id(),
+                        field.enterprise_number(),
+                        field.value().to_vec(),
+                        field.is_scope(),
+                        field.element().map(|element| element.name()),
+                    ))
+                });
+                records.push((scope, record.template_id(), record.is_options(), fields));
+            },
+        )
+        .expect("parse ok");
+    (decoded, records)
+}
+
+#[test]
+fn field_visitor_exposes_unknown_enterprise_and_variable_length_fields() {
+    let mut template = Builder::new();
+    template
+        .put(256, 2)
+        .put(4, 2)
+        .put(elements::OCTET_DELTA_COUNT as u64, 2)
+        .put(8, 2)
+        .put(0x8000 | 100, 2)
+        .put(4, 2)
+        .put(9, 4)
+        .put(600, 2)
+        .put(2, 2)
+        .put(elements::INTERFACE_NAME as u64, 2)
+        .put(0xffff, 2);
+    let mut data = Builder::new();
+    data.put(1500, 8).put(0xdead_beef, 4).put(7, 2).put(3, 1);
+    data.buf.extend_from_slice(b"eth");
+    let bytes = packet(
+        ipfix_header(5),
+        &[flowset(2, &template.buf), flowset(256, &data.buf)],
+    );
+
+    let ctx = FlowContext::new();
+    let (decoded, records) = visit_fields(&ctx, &bytes);
+
+    assert_eq!(decoded, 1);
+    assert_eq!(ctx.active_flows(), 0);
+    assert_eq!(
+        records,
+        vec![(
+            Scope::IpfixDomain(5),
+            256,
+            false,
+            vec![
+                (
+                    1,
+                    None,
+                    1500u64.to_be_bytes().to_vec(),
+                    false,
+                    Some("octetDeltaCount")
+                ),
+                (100, Some(9), vec![0xde, 0xad, 0xbe, 0xef], false, None),
+                (600, None, vec![0, 7], false, None),
+                (
+                    elements::INTERFACE_NAME,
+                    None,
+                    b"eth".to_vec(),
+                    false,
+                    Some("interfaceName")
+                ),
+            ],
+        )]
+    );
+}
+
+#[test]
+fn field_visitor_delivers_options_records_without_misreading_v9_scope_types() {
+    let mut b = Builder::new();
+    b.put(9, 2)
+        .put(2, 2)
+        .put(1000, 4)
+        .put(1_700_000_000, 4)
+        .put(1, 4)
+        .put(42, 4);
+    b.put(1, 2)
+        .put(18, 2)
+        .put(260, 2)
+        .put(4, 2)
+        .put(4, 2)
+        .put(1, 2)
+        .put(4, 2)
+        .put(34, 2)
+        .put(4, 2);
+    b.put(260, 2).put(12, 2).put(0x0000_0001, 4).put(1000, 4);
+
+    let ctx = FlowContext::new();
+    let (decoded, records) = visit_fields(&ctx, &b.buf);
+
+    assert_eq!(decoded, 1, "options records are delivered and counted");
+    assert_eq!(ctx.stats().options_records_processed, 1);
+    assert_eq!(ctx.stats().data_records_processed, 0);
+    assert_eq!(
+        records,
+        vec![(
+            Scope::V9Domain(42),
+            260,
+            true,
+            vec![
+                (1, None, vec![0, 0, 0, 1], true, None),
+                (
+                    34,
+                    None,
+                    1000u32.to_be_bytes().to_vec(),
+                    false,
+                    Some("samplingInterval")
+                ),
+            ],
+        )]
+    );
+}
+
+#[test]
+fn field_visitor_omits_metadata_for_v9_field_types_above_127() {
+    let mut b = Builder::new();
+    b.put(9, 2)
+        .put(2, 2)
+        .put(1000, 4)
+        .put(1_700_000_000, 4)
+        .put(1, 4)
+        .put(42, 4);
+    b.put(0, 2)
+        .put(16, 2)
+        .put(256, 2)
+        .put(2, 2)
+        .put(8, 2)
+        .put(4, 2)
+        .put(444, 2)
+        .put(4, 2);
+    b.put(256, 2).put(12, 2).put(0xC0A8_0001, 4).put(65001, 4);
+
+    let ctx = FlowContext::new();
+    let (decoded, records) = visit_fields(&ctx, &b.buf);
+
+    assert_eq!(decoded, 1);
+    assert_eq!(
+        records,
+        vec![(
+            Scope::V9Domain(42),
+            256,
+            false,
+            vec![
+                (
+                    8,
+                    None,
+                    vec![0xC0, 0xA8, 0, 1],
+                    false,
+                    Some("sourceIPv4Address")
+                ),
+                (444, None, 65001u32.to_be_bytes().to_vec(), false, None),
+            ],
+        )]
+    );
+}
+
+#[test]
+fn field_visitor_skips_v5_records() {
+    let ctx = FlowContext::new();
+    let (decoded, records) = visit_fields(&ctx, &sample_v5_packet(&[Default::default()]));
+    assert_eq!(decoded, 0, "v5 records have no template to visit");
+    assert!(records.is_empty());
+    assert_eq!(
+        ctx.stats().data_records_processed,
+        1,
+        "but are still counted"
+    );
+}
+
+#[test]
+fn field_visitor_resolves_ipfix_scope_fields_and_empty_variable_length_values() {
+    let mut template = Builder::new();
+    template
+        .put(300, 2)
+        .put(3, 2)
+        .put(1, 2)
+        .put(elements::OBSERVATION_DOMAIN_ID as u64, 2)
+        .put(4, 2)
+        .put(elements::SAMPLING_PACKET_INTERVAL as u64, 2)
+        .put(4, 2)
+        .put(elements::INTERFACE_DESCRIPTION as u64, 2)
+        .put(0xffff, 2);
+    let mut data = Builder::new();
+    data.put(5, 4).put(10, 4).put(0, 1);
+    let bytes = packet(
+        ipfix_header(5),
+        &[flowset(3, &template.buf), flowset(300, &data.buf)],
+    );
+
+    let (decoded, records) = visit_fields(&FlowContext::new(), &bytes);
+
+    assert_eq!(decoded, 1);
+    assert_eq!(
+        records,
+        vec![(
+            Scope::IpfixDomain(5),
+            300,
+            true,
+            vec![
+                (
+                    elements::OBSERVATION_DOMAIN_ID,
+                    None,
+                    vec![0, 0, 0, 5],
+                    true,
+                    Some("observationDomainId")
+                ),
+                (
+                    elements::SAMPLING_PACKET_INTERVAL,
+                    None,
+                    vec![0, 0, 0, 10],
+                    false,
+                    Some("samplingPacketInterval")
+                ),
+                (
+                    elements::INTERFACE_DESCRIPTION,
+                    None,
+                    Vec::new(),
+                    false,
+                    Some("interfaceDescription")
+                ),
+            ],
+        )]
+    );
 }

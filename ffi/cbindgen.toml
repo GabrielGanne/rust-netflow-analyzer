@@ -23,6 +23,8 @@ include = ["netflow_analyzer_core"]
 include = [
     "NetflowAnalyzerConfig",
     "NetflowAnalyzerContext",
+    "NetflowAnalyzerDataRecord",
+    "NetflowAnalyzerField",
     "NetflowAnalyzerFlowRecord",
     "NetflowAnalyzerStats",
 ]

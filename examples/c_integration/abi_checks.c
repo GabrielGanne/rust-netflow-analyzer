@@ -97,6 +97,34 @@ static_assert(offsetof(NetflowAnalyzerFlowRecord, present) == 144, "FlowRecord l
 static_assert(offsetof(NetflowAnalyzerFlowRecord, exporter_key_hi) == 152, "FlowRecord layout changed");
 static_assert(offsetof(NetflowAnalyzerFlowRecord, reserved) == 160, "FlowRecord reserved tail moved");
 
+/* NetflowAnalyzerField: three pointers, u32, two u16, three u8, [u8;5]. */
+static_assert(sizeof(NetflowAnalyzerField) == 40, "Field size changed (ABI break)");
+static_assert(NFA_ALIGNOF(NetflowAnalyzerField) == 8, "Field alignment changed (ABI break)");
+static_assert(offsetof(NetflowAnalyzerField, value) == 0, "Field layout changed");
+static_assert(offsetof(NetflowAnalyzerField, name) == 8, "Field layout changed");
+static_assert(offsetof(NetflowAnalyzerField, units) == 16, "Field layout changed");
+static_assert(offsetof(NetflowAnalyzerField, enterprise_number) == 24, "Field layout changed");
+static_assert(offsetof(NetflowAnalyzerField, element_id) == 28, "Field layout changed");
+static_assert(offsetof(NetflowAnalyzerField, value_length) == 30, "Field layout changed");
+static_assert(offsetof(NetflowAnalyzerField, flags) == 32, "Field layout changed");
+static_assert(offsetof(NetflowAnalyzerField, data_type) == 33, "Field layout changed");
+static_assert(offsetof(NetflowAnalyzerField, semantics) == 34, "Field layout changed");
+static_assert(offsetof(NetflowAnalyzerField, reserved) == 35, "Field reserved tail moved");
+
+/* NetflowAnalyzerDataRecord: field array, counts, exporter key, ids, [u64;4]. */
+static_assert(sizeof(NetflowAnalyzerDataRecord) == 72, "DataRecord size changed (ABI break)");
+static_assert(NFA_ALIGNOF(NetflowAnalyzerDataRecord) == 8, "DataRecord alignment changed (ABI break)");
+static_assert(offsetof(NetflowAnalyzerDataRecord, fields) == 0, "DataRecord layout changed");
+static_assert(offsetof(NetflowAnalyzerDataRecord, field_count) == 8, "DataRecord layout changed");
+static_assert(offsetof(NetflowAnalyzerDataRecord, observation_domain) == 12, "DataRecord layout changed");
+static_assert(offsetof(NetflowAnalyzerDataRecord, exporter_key) == 16, "DataRecord layout changed");
+static_assert(offsetof(NetflowAnalyzerDataRecord, exporter_key_hi) == 24, "DataRecord layout changed");
+static_assert(offsetof(NetflowAnalyzerDataRecord, template_id) == 32, "DataRecord layout changed");
+static_assert(offsetof(NetflowAnalyzerDataRecord, scope_protocol) == 34, "DataRecord layout changed");
+static_assert(offsetof(NetflowAnalyzerDataRecord, flags) == 35, "DataRecord layout changed");
+static_assert(offsetof(NetflowAnalyzerDataRecord, reserved_u32) == 36, "DataRecord layout changed");
+static_assert(offsetof(NetflowAnalyzerDataRecord, reserved) == 40, "DataRecord reserved tail moved");
+
 /*
  * A reference to every exported function. Taking each address forces the
  * compiler to see a C-linkage declaration for it (in both C and C++ builds of
@@ -126,4 +154,5 @@ const nfa_anyfn netflow_analyzer_abi_export_probe[] = {
     (nfa_anyfn)netflow_analyzer_purge_exporter_addr,
     (nfa_anyfn)netflow_analyzer_process_packet_from_addr_at,
     (nfa_anyfn)netflow_analyzer_decode_packet_from_addr_at,
+    (nfa_anyfn)netflow_analyzer_decode_fields_from_addr_at,
 };

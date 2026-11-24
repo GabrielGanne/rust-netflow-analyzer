@@ -23,13 +23,16 @@
 //! - **Telemetry**: `netflow_analyzer_get_stats` returns a point-in-time snapshot of
 //!   parsing diagnostics and resident flow counts.
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 use std::time::Duration;
 
 use netflow_analyzer_core::cache::AgingConfig;
 use netflow_analyzer_core::clock::ClockConfig;
-use netflow_analyzer_core::records::{FlowFields, FlowRecord, NetflowAnalyzerFlowRecord};
+use netflow_analyzer_core::elements::Status;
+use netflow_analyzer_core::records::{
+    DataRecord, Field, FlowFields, FlowRecord, NetflowAnalyzerFlowRecord,
+};
 use netflow_analyzer_core::scope::{ExporterKey, Scope};
 use netflow_analyzer_core::stats::NetflowAnalyzerStats;
 use netflow_analyzer_core::{EngineConfig, FlowContext, PacketError};
@@ -51,7 +54,7 @@ pub const NETFLOW_ANALYZER_SCOPE_V5: u8 = 2;
 /// compare this compile-time value from the header against
 /// [`netflow_analyzer_abi_version`] at runtime to detect a header/library
 /// mismatch before using the API.
-pub const NETFLOW_ANALYZER_ABI_VERSION: u32 = 4;
+pub const NETFLOW_ANALYZER_ABI_VERSION: u32 = 5;
 
 /// C-compatible callback invoked whenever a flow is emitted: from the
 /// background aging thread on idle eviction or active-timeout rollover, and
@@ -135,6 +138,97 @@ pub type NetflowAnalyzerRecordCallback = Option<
         user_data: *mut c_void,
     ),
 >;
+
+/// One field of a [`NetflowAnalyzerDataRecord`]. Added in ABI version 5.
+///
+/// `name` and `units` point to static NUL-terminated strings, or are null when
+/// the element is not in the IANA registry snapshot (unassigned, enterprise
+/// specific, a NetFlow v9 scope type, or a NetFlow v9 field type above 127,
+/// whose meaning is vendor-defined) or has no units. `value` is borrowed
+/// from the packet and valid only for the duration of the callback; it is
+/// non-null but must not be dereferenced when `value_length` is 0.
+#[repr(C)]
+pub struct NetflowAnalyzerField {
+    /// Raw value bytes, without any IPFIX variable-length prefix.
+    pub value: *const u8,
+    /// IANA element name, or null when unknown.
+    pub name: *const c_char,
+    /// IANA units, or null when unknown or unspecified.
+    pub units: *const c_char,
+    /// Private Enterprise Number; meaningful only with
+    /// `NETFLOW_ANALYZER_FIELD_ENTERPRISE`.
+    pub enterprise_number: u32,
+    /// Information element identifier, or the NetFlow v9 scope type for a v9
+    /// option scope field.
+    pub element_id: u16,
+    /// Length of `value` in bytes.
+    pub value_length: u16,
+    /// `NETFLOW_ANALYZER_FIELD_*` flags.
+    pub flags: u8,
+    /// IANA abstract data type value (RFC 7012), or
+    /// `NETFLOW_ANALYZER_FIELD_UNKNOWN`.
+    pub data_type: u8,
+    /// IANA data type semantics value (RFC 7012), or
+    /// `NETFLOW_ANALYZER_FIELD_UNKNOWN` when unknown or unspecified.
+    pub semantics: u8,
+    /// Reserved for future fields. Always zero today.
+    pub reserved: [u8; 5],
+}
+
+/// One NetFlow v9 or IPFIX data record delivered to a
+/// [`NetflowAnalyzerDataRecordCallback`]. Added in ABI version 5.
+#[repr(C)]
+pub struct NetflowAnalyzerDataRecord {
+    /// `field_count` fields in template order, valid only for the duration of
+    /// the callback.
+    pub fields: *const NetflowAnalyzerField,
+    /// Number of entries in `fields`.
+    pub field_count: u32,
+    /// Observation domain (v9 `source_id` / IPFIX domain).
+    pub observation_domain: u32,
+    /// Exporter key, low 64 bits.
+    pub exporter_key: u64,
+    /// Exporter key, high 64 bits.
+    pub exporter_key_hi: u64,
+    /// Identifier of the template describing this record.
+    pub template_id: u16,
+    /// Protocol discriminator (`NETFLOW_ANALYZER_SCOPE_*`).
+    pub scope_protocol: u8,
+    /// `NETFLOW_ANALYZER_DATA_RECORD_*` flags.
+    pub flags: u8,
+    /// Reserved for future fields. Always zero today.
+    pub reserved_u32: u32,
+    /// Reserved for future fields. Always zero today.
+    pub reserved: [u64; 4],
+}
+
+/// C-compatible callback invoked once per data record by
+/// `netflow_analyzer_decode_fields_from_addr_at`. It follows the same contract
+/// as [`NetflowAnalyzerRecordCallback`]:
+///
+/// - Thread: it runs synchronously on the thread that called
+///   `netflow_analyzer_decode_fields_from_addr_at`, never the aging thread.
+/// - Lifetime: `record`, its `fields` array, and every `value`, `name`, and
+///   `units` pointer are borrowed for the duration of the call only. Copy out
+///   anything you need to retain; never store the pointers.
+/// - Reentrancy and duration: no internal cache lock is held while it runs,
+///   so calling back into the engine does not deadlock. Do **not** purge the
+///   exporter being decoded from within it (the enclosing call keeps walking
+///   later Sets and can repopulate that key's state), do **not** call
+///   `netflow_analyzer_destroy`, and return promptly without blocking.
+pub type NetflowAnalyzerDataRecordCallback =
+    Option<extern "C" fn(record: *const NetflowAnalyzerDataRecord, user_data: *mut c_void)>;
+
+/// The field's element is enterprise specific (`enterprise_number` is valid).
+pub const NETFLOW_ANALYZER_FIELD_ENTERPRISE: u8 = 1 << 0;
+/// The field is part of an option scope.
+pub const NETFLOW_ANALYZER_FIELD_SCOPE: u8 = 1 << 1;
+/// The field's element is deprecated in the IANA registry.
+pub const NETFLOW_ANALYZER_FIELD_DEPRECATED: u8 = 1 << 2;
+/// `data_type` / `semantics` value for an unknown element or unspecified semantics.
+pub const NETFLOW_ANALYZER_FIELD_UNKNOWN: u8 = 0xff;
+/// The record is an options data record (exporter metadata, not a flow).
+pub const NETFLOW_ANALYZER_DATA_RECORD_OPTIONS: u8 = 1 << 0;
 
 // Presence bits for `NetflowAnalyzerFlowRecord::present`. A field whose bit is
 // clear was not exported by the source records: its value is `0` and should be
@@ -910,6 +1004,111 @@ pub unsafe extern "C" fn netflow_analyzer_decode_packet_from_addr_at(
     })
 }
 
+fn field_to_ffi(field: &Field<'_>) -> NetflowAnalyzerField {
+    let element = field.element();
+    let mut flags = 0;
+    if field.enterprise_number().is_some() {
+        flags |= NETFLOW_ANALYZER_FIELD_ENTERPRISE;
+    }
+    if field.is_scope() {
+        flags |= NETFLOW_ANALYZER_FIELD_SCOPE;
+    }
+    if element.is_some_and(|e| e.status() == Status::Deprecated) {
+        flags |= NETFLOW_ANALYZER_FIELD_DEPRECATED;
+    }
+    NetflowAnalyzerField {
+        value: field.value().as_ptr(),
+        name: element.map_or(std::ptr::null(), |e| e.name_cstr().as_ptr()),
+        units: element
+            .and_then(|e| e.units_cstr())
+            .map_or(std::ptr::null(), |units| units.as_ptr()),
+        enterprise_number: field.enterprise_number().unwrap_or(0),
+        element_id: field.element_id(),
+        value_length: u16::try_from(field.value().len())
+            .expect("template field lengths and variable-length prefixes are u16"),
+        flags,
+        data_type: element.map_or(NETFLOW_ANALYZER_FIELD_UNKNOWN, |e| e.data_type() as u8),
+        semantics: element
+            .and_then(|e| e.semantics())
+            .map_or(NETFLOW_ANALYZER_FIELD_UNKNOWN, |s| s as u8),
+        reserved: [0; 5],
+    }
+}
+
+/// Field-level decode-only entry point: delivers every NetFlow v9 and IPFIX
+/// data record, flow and options alike, with all of its fields, including
+/// unknown and enterprise-specific ones, and their IANA metadata. NetFlow v5
+/// records have no template and are not delivered. Values are raw exporter
+/// bytes; sampling is not applied. Template, clock, and sampling state is
+/// retained per exporter and the flow cache is never touched, so any context
+/// can be used. Statistics are updated as on the other entry points: flow
+/// records, NetFlow v5 included, count in `data_records_processed` and options
+/// records in `options_records_processed`, so the return value matches neither
+/// counter, and decoding a packet through several entry points counts its
+/// records again. Added in ABI version 5.
+///
+/// Returns the number of records delivered to `callback`, options records
+/// included (so `0` for a NetFlow v5 packet), `-1` on a null argument, `-2` on a malformed packet, `-3` when
+/// the clock check drops the packet, and `-4` on an internal error.
+///
+/// # Safety
+/// `ctx` must be null or a valid context pointer; `exporter_key` must be null
+/// or point to 16 readable bytes; `packet_bytes` must be null or point to
+/// `length` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn netflow_analyzer_decode_fields_from_addr_at(
+    ctx: *const NetflowAnalyzerContext,
+    exporter_key: *const u8,
+    packet_bytes: *const u8,
+    length: u32,
+    receipt_time_ns: u64,
+    callback: NetflowAnalyzerDataRecordCallback,
+    user_data: *mut c_void,
+) -> i32 {
+    guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
+        if ctx.is_null() || exporter_key.is_null() || packet_bytes.is_null() {
+            return -1;
+        }
+        let Some(callback) = callback else {
+            return -1;
+        };
+        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let mut fields = Vec::new();
+        let mut sink = |exporter: ExporterKey, scope: Scope, record: &DataRecord<'_>| {
+            fields.clear();
+            fields.reserve(record.field_count());
+            record.for_each_field(|field| fields.push(field_to_ffi(field)));
+            let ffi_record = NetflowAnalyzerDataRecord {
+                fields: fields.as_ptr(),
+                field_count: fields.len() as u32,
+                observation_domain: scope.observation_domain(),
+                exporter_key: exporter as u64,
+                exporter_key_hi: (exporter >> 64) as u64,
+                template_id: record.template_id(),
+                scope_protocol: scope.protocol_tag(),
+                flags: if record.is_options() {
+                    NETFLOW_ANALYZER_DATA_RECORD_OPTIONS
+                } else {
+                    0
+                },
+                reserved_u32: 0,
+                reserved: [0; 4],
+            };
+            callback(&ffi_record, user_data);
+        };
+        match (*ctx).internal.decode_fields_from_at(
+            exporter_key_from_bytes(exporter_key),
+            data,
+            receipt_time_ns,
+            &mut sink,
+        ) {
+            Ok(records) => records as i32,
+            Err(PacketError::ClockSkewExceeded) => -3,
+            Err(_) => -2,
+        }
+    })
+}
+
 /// Destructor exposed to C. Stops the aging thread and releases all memory.
 ///
 /// # Required shutdown sequence
@@ -1027,6 +1226,15 @@ const _ABI_SIGNATURES: () = {
         NetflowAnalyzerRecordCallback,
         *mut c_void,
     ) -> i32 = netflow_analyzer_decode_packet_from_addr_at;
+    let _: unsafe extern "C" fn(
+        *const NetflowAnalyzerContext,
+        *const u8,
+        *const u8,
+        u32,
+        u64,
+        NetflowAnalyzerDataRecordCallback,
+        *mut c_void,
+    ) -> i32 = netflow_analyzer_decode_fields_from_addr_at;
 };
 
 #[cfg(test)]
@@ -1580,6 +1788,118 @@ mod tests {
         }
     }
 
+    type CapturedField = (u16, u32, u8, u8, u8, Option<String>, Vec<u8>);
+    type CapturedRecord = (u64, u64, u16, u8, Vec<CapturedField>);
+
+    extern "C" fn capture_fields_cb(
+        record: *const NetflowAnalyzerDataRecord,
+        user_data: *mut c_void,
+    ) {
+        unsafe {
+            let out = &mut *(user_data as *mut Vec<CapturedRecord>);
+            let rec = &*record;
+            let fields = std::slice::from_raw_parts(rec.fields, rec.field_count as usize)
+                .iter()
+                .map(|f| {
+                    let name = (!f.name.is_null()).then(|| {
+                        std::ffi::CStr::from_ptr(f.name)
+                            .to_str()
+                            .unwrap()
+                            .to_owned()
+                    });
+                    let value = std::slice::from_raw_parts(f.value, f.value_length as usize);
+                    (
+                        f.element_id,
+                        f.enterprise_number,
+                        f.flags,
+                        f.data_type,
+                        f.semantics,
+                        name,
+                        value.to_vec(),
+                    )
+                })
+                .collect();
+            out.push((
+                rec.exporter_key_hi,
+                rec.exporter_key,
+                rec.template_id,
+                rec.flags,
+                fields,
+            ));
+        }
+    }
+
+    #[test]
+    fn decode_fields_exposes_every_field_with_iana_metadata() {
+        let ctx = unsafe { netflow_analyzer_create(ptr::null(), None, ptr::null_mut()) };
+        let mut key = [0u8; 16];
+        key[0] = 0x20;
+        key[15] = 0x07;
+        let mut seen: Vec<CapturedRecord> = Vec::new();
+        let decode = |packet: &[u8], seen: &mut Vec<CapturedRecord>| unsafe {
+            netflow_analyzer_decode_fields_from_addr_at(
+                ctx,
+                key.as_ptr(),
+                packet.as_ptr(),
+                packet.len() as u32,
+                1_700_000_000_000_000_000,
+                Some(capture_fields_cb),
+                seen as *mut Vec<CapturedRecord> as *mut c_void,
+            )
+        };
+        assert_eq!(decode(&v9_packet(), &mut seen), 1);
+        assert_eq!(decode(&v9_options_packet(), &mut seen), 1);
+        let source = (
+            8,
+            0,
+            0,
+            18,
+            0,
+            Some("sourceIPv4Address".to_owned()),
+            vec![0xC0, 0xA8, 0, 1],
+        );
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            (seen[0].0, seen[0].1, seen[0].2, seen[0].3),
+            (0x2000_0000_0000_0000, 7, 256, 0)
+        );
+        assert_eq!(seen[0].4.len(), 3);
+        assert_eq!(seen[0].4[0], source);
+        let (_, _, template_id, flags, fields) = &seen[1];
+        assert_eq!(
+            (*template_id, *flags),
+            (260, NETFLOW_ANALYZER_DATA_RECORD_OPTIONS)
+        );
+        let scope = &fields[0];
+        assert_eq!(scope.2, NETFLOW_ANALYZER_FIELD_SCOPE);
+        assert_eq!(
+            (scope.3, scope.4, &scope.5),
+            (
+                NETFLOW_ANALYZER_FIELD_UNKNOWN,
+                NETFLOW_ANALYZER_FIELD_UNKNOWN,
+                &None
+            )
+        );
+        assert_eq!(fields[1].2, NETFLOW_ANALYZER_FIELD_DEPRECATED);
+        assert_eq!(fields[1].5.as_deref(), Some("samplingInterval"));
+
+        assert_eq!(
+            unsafe {
+                netflow_analyzer_decode_fields_from_addr_at(
+                    ctx,
+                    key.as_ptr(),
+                    ptr::null(),
+                    0,
+                    0,
+                    Some(capture_fields_cb),
+                    ptr::null_mut(),
+                )
+            },
+            -1
+        );
+        unsafe { netflow_analyzer_destroy(ctx) };
+    }
+
     #[test]
     fn decode_only_context_decodes_with_16_byte_key() {
         let ctx = unsafe { netflow_analyzer_create(ptr::null(), None, ptr::null_mut()) };
@@ -1730,6 +2050,35 @@ mod tests {
         assert_eq!(offset_of!(NetflowAnalyzerFlowRecord, present), 144);
         assert_eq!(offset_of!(NetflowAnalyzerFlowRecord, exporter_key_hi), 152);
         assert_eq!(offset_of!(NetflowAnalyzerFlowRecord, reserved), 160);
+
+        assert_eq!(size_of::<NetflowAnalyzerField>(), 40);
+        assert_eq!(align_of::<NetflowAnalyzerField>(), 8);
+        assert_eq!(offset_of!(NetflowAnalyzerField, value), 0);
+        assert_eq!(offset_of!(NetflowAnalyzerField, name), 8);
+        assert_eq!(offset_of!(NetflowAnalyzerField, units), 16);
+        assert_eq!(offset_of!(NetflowAnalyzerField, enterprise_number), 24);
+        assert_eq!(offset_of!(NetflowAnalyzerField, element_id), 28);
+        assert_eq!(offset_of!(NetflowAnalyzerField, value_length), 30);
+        assert_eq!(offset_of!(NetflowAnalyzerField, flags), 32);
+        assert_eq!(offset_of!(NetflowAnalyzerField, data_type), 33);
+        assert_eq!(offset_of!(NetflowAnalyzerField, semantics), 34);
+        assert_eq!(offset_of!(NetflowAnalyzerField, reserved), 35);
+
+        assert_eq!(size_of::<NetflowAnalyzerDataRecord>(), 72);
+        assert_eq!(align_of::<NetflowAnalyzerDataRecord>(), 8);
+        assert_eq!(offset_of!(NetflowAnalyzerDataRecord, fields), 0);
+        assert_eq!(offset_of!(NetflowAnalyzerDataRecord, field_count), 8);
+        assert_eq!(
+            offset_of!(NetflowAnalyzerDataRecord, observation_domain),
+            12
+        );
+        assert_eq!(offset_of!(NetflowAnalyzerDataRecord, exporter_key), 16);
+        assert_eq!(offset_of!(NetflowAnalyzerDataRecord, exporter_key_hi), 24);
+        assert_eq!(offset_of!(NetflowAnalyzerDataRecord, template_id), 32);
+        assert_eq!(offset_of!(NetflowAnalyzerDataRecord, scope_protocol), 34);
+        assert_eq!(offset_of!(NetflowAnalyzerDataRecord, flags), 35);
+        assert_eq!(offset_of!(NetflowAnalyzerDataRecord, reserved_u32), 36);
+        assert_eq!(offset_of!(NetflowAnalyzerDataRecord, reserved), 40);
     }
 
     #[test]

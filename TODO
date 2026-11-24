@@ -1,5 +1,0 @@
-# TODO
-
-## To investigate
-
-- [ ] Implement the dpdk_runner crate (high-performance packet source).

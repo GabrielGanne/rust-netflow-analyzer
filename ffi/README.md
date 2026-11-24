@@ -27,6 +27,29 @@ make install PREFIX=/usr/local
 pkg-config --cflags --libs netflow-analyzer
 ```
 
+## Callbacks
+
+The decode-only record callback (`NetflowAnalyzerRecordCallback`) takes the
+observation domain as a leading argument, redundant with
+`record->observation_domain` and kept for source compatibility. The flow
+callback and the field-level callback (`NetflowAnalyzerDataRecordCallback`,
+ABI version 5) take only the record and `user_data`: the observation domain,
+exporter key, and scope protocol are fields of the record, so it can grow
+through its reserved slots without changing the callback signature. Records and fields
+passed to callbacks are borrowed and valid only for the duration of the call.
+A field's `value` is non-null even when `value_length` is 0; do not dereference
+it then.
+
+`netflow_analyzer_decode_fields_from_addr_at` returns the number of records
+delivered to the callback, options records included; NetFlow v5 records have
+no template, are not delivered, and are not counted. Statistics are updated as
+on every decode entry point: flow records, NetFlow v5 included, count in
+`data_records_processed` and options records in `options_records_processed`.
+The return value therefore matches neither counter: an options-only packet
+returns 1 and leaves `data_records_processed` unchanged, while a NetFlow v5
+packet returns 0 and increments it. Decoding the same packet through two entry
+points counts its records twice.
+
 ## Error codes and panics
 
 Integer-returning functions return `-1` for invalid arguments, `-2` for a

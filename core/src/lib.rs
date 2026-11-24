@@ -69,7 +69,7 @@ pub mod stats;
 
 pub use cache::AgingConfig;
 pub use clock::ClockConfig;
-pub use records::{FlowFields, FlowRecord, NetflowAnalyzerFlowRecord};
+pub use records::{DataRecord, Field, FlowFields, FlowRecord, NetflowAnalyzerFlowRecord};
 pub use scope::{ExporterKey, Scope, SINGLE_EXPORTER};
 pub use stats::NetflowAnalyzerStats;
 
@@ -267,6 +267,13 @@ pub struct FlowContext {
     aging: Mutex<Option<AgingHandle>>,
 }
 
+/// Per-record outputs of `FlowContext::decode_at`: normalized fields for flow
+/// records, and the raw [`DataRecord`] for every v9/IPFIX record.
+struct RecordSinks<'s> {
+    flow: &'s mut dyn FnMut(ExporterKey, Scope, &FlowFields, SamplingRatio),
+    record: &'s mut dyn FnMut(ExporterKey, Scope, &DataRecord<'_>),
+}
+
 impl FlowContext {
     /// Creates an engine using the default configuration.
     pub fn new() -> Self {
@@ -350,6 +357,7 @@ impl FlowContext {
                     ratio,
                 );
             },
+            &mut |_, _, _| {},
         )
     }
 
@@ -452,7 +460,46 @@ impl FlowContext {
                 fields.packets = ratio.expand(fields.packets);
                 sink(exporter, scope, &fields);
             },
+            &mut |_, _, _| {},
         )
+    }
+
+    /// Field-level decode-only entry point: delivers every NetFlow v9 and IPFIX
+    /// data record, flow and options alike, to `sink` as a [`DataRecord`] whose
+    /// fields can be walked with their IANA metadata, including unknown and
+    /// enterprise-specific elements. NetFlow v5 records have no template and
+    /// are not delivered.
+    ///
+    /// Like [`Self::decode_packet_from_at`], template, clock, and sampling
+    /// state is updated and the flow cache is never touched. Values are raw
+    /// exporter bytes: sampling is not applied. Returns the number of records
+    /// delivered to `sink`, options records included.
+    ///
+    /// Statistics are updated as on the other entry points: flow records,
+    /// NetFlow v5 included, count in [`NetflowAnalyzerStats`]
+    /// `data_records_processed` and options records in
+    /// `options_records_processed`. The return value therefore matches
+    /// neither counter, and decoding the same packet through several entry
+    /// points counts its records again.
+    pub fn decode_fields_from_at(
+        &self,
+        exporter: ExporterKey,
+        raw_bytes: &[u8],
+        receipt_time_ns: u64,
+        sink: &mut dyn FnMut(ExporterKey, Scope, &DataRecord<'_>),
+    ) -> Result<usize, PacketError> {
+        let mut delivered = 0usize;
+        self.decode_at(
+            exporter,
+            raw_bytes,
+            receipt_time_ns,
+            &mut |_, _, _, _| {},
+            &mut |exporter, scope, record| {
+                delivered += 1;
+                sink(exporter, scope, record);
+            },
+        )?;
+        Ok(delivered)
     }
 
     /// Core decode routine shared by every entry point. Decodes the datagram
@@ -464,7 +511,12 @@ impl FlowContext {
         raw_bytes: &[u8],
         receipt_time_ns: u64,
         sink: &mut dyn FnMut(ExporterKey, Scope, &FlowFields, SamplingRatio),
+        record_sink: &mut dyn FnMut(ExporterKey, Scope, &DataRecord<'_>),
     ) -> Result<usize, PacketError> {
+        let mut sinks = RecordSinks {
+            flow: sink,
+            record: record_sink,
+        };
         let (mut payload, header) = match parser::parse_packet_header(raw_bytes) {
             Ok(parsed) => parsed,
             Err(_) => {
@@ -537,7 +589,14 @@ impl FlowContext {
         // NetFlow v5 is template-less: the payload is simply `count` fixed-size
         // records, so it takes a dedicated decode path instead of a set walk.
         if let ParsedHeader::V5(ref h) = header {
-            return Ok(self.process_v5_records(exporter, scope, payload, h, time_context, sink));
+            return Ok(self.process_v5_records(
+                exporter,
+                scope,
+                payload,
+                h,
+                time_context,
+                sinks.flow,
+            ));
         }
 
         let mut data_records = 0usize;
@@ -691,7 +750,7 @@ impl FlowContext {
                             &template,
                             body,
                             time_context,
-                            sink,
+                            &mut sinks,
                         );
                         v9_remaining = v9_remaining.and_then(|n| n.checked_sub(records));
                         if !template.is_options {
@@ -833,7 +892,7 @@ impl FlowContext {
         template: &parser::TemplateRecord,
         body: &[u8],
         time_context: RecordTimeContext,
-        sink: &mut dyn FnMut(ExporterKey, Scope, &FlowFields, SamplingRatio),
+        sinks: &mut RecordSinks<'_>,
     ) -> usize {
         // Options data records carry exporter metadata, not observed flows, so
         // they are decoded and interpreted separately without polluting the flow
@@ -847,11 +906,12 @@ impl FlowContext {
                     if let Some((fields, _)) =
                         FlowFields::from_record_sized_at(template, record, Some(time_context))
                     {
+                        (sinks.record)(exporter, scope, &DataRecord::new(template, record, scope));
                         if is_options {
                             self.consume_options_record(exporter, scope, template, record);
                         } else {
                             let ratio = self.sampling_ratio(exporter, scope, &fields);
-                            sink(exporter, scope, &fields, ratio);
+                            (sinks.flow)(exporter, scope, &fields, ratio);
                         }
                         count += 1;
                     }
@@ -863,16 +923,17 @@ impl FlowContext {
                 while !cursor.is_empty() {
                     match FlowFields::from_record_sized_at(template, cursor, Some(time_context)) {
                         Some((fields, consumed)) if consumed > 0 && consumed <= cursor.len() => {
+                            let record = &cursor[..consumed];
+                            (sinks.record)(
+                                exporter,
+                                scope,
+                                &DataRecord::new(template, record, scope),
+                            );
                             if is_options {
-                                self.consume_options_record(
-                                    exporter,
-                                    scope,
-                                    template,
-                                    &cursor[..consumed],
-                                );
+                                self.consume_options_record(exporter, scope, template, record);
                             } else {
                                 let ratio = self.sampling_ratio(exporter, scope, &fields);
-                                sink(exporter, scope, &fields, ratio);
+                                (sinks.flow)(exporter, scope, &fields, ratio);
                             }
                             count += 1;
                             cursor = &cursor[consumed..];
