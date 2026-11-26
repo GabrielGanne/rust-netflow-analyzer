@@ -507,7 +507,7 @@ pub unsafe extern "C" fn netflow_analyzer_get_stats(
 ///
 /// # Safety
 /// `ctx` must be a valid context pointer and `packet_bytes` must point to at
-/// least `length` readable bytes.
+/// least `length` readable bytes that are not modified until the call returns.
 #[no_mangle]
 pub unsafe extern "C" fn netflow_analyzer_process_packet(
     ctx: *const NetflowAnalyzerContext,
@@ -622,7 +622,8 @@ pub unsafe extern "C" fn netflow_analyzer_process_packet_from_at(
 ///
 /// # Safety
 /// `ctx` must be a valid context pointer and `packet_bytes` must point to at
-/// least `length` readable bytes. `user_data` is passed through unchanged.
+/// least `length` readable bytes that are not modified until the call returns,
+/// including from `callback`. `user_data` is passed through unchanged.
 #[no_mangle]
 pub unsafe extern "C" fn netflow_analyzer_decode_packet(
     ctx: *const NetflowAnalyzerContext,
@@ -1054,7 +1055,8 @@ fn field_to_ffi(field: &Field<'_>) -> NetflowAnalyzerField {
 /// # Safety
 /// `ctx` must be null or a valid context pointer; `exporter_key` must be null
 /// or point to 16 readable bytes; `packet_bytes` must be null or point to
-/// `length` readable bytes.
+/// `length` readable bytes that are not modified until the call returns,
+/// including from `callback`.
 #[no_mangle]
 pub unsafe extern "C" fn netflow_analyzer_decode_fields_from_addr_at(
     ctx: *const NetflowAnalyzerContext,

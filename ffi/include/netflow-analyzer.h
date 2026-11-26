@@ -707,7 +707,7 @@ NetflowAnalyzerStats netflow_analyzer_get_stats(const NetflowAnalyzerContext *ct
  *
  * # Safety
  * `ctx` must be a valid context pointer and `packet_bytes` must point to at
- * least `length` readable bytes.
+ * least `length` readable bytes that are not modified until the call returns.
  */
 int32_t netflow_analyzer_process_packet(const NetflowAnalyzerContext *ctx,
                                         const uint8_t *packet_bytes,
@@ -764,7 +764,8 @@ int32_t netflow_analyzer_process_packet_from_at(const NetflowAnalyzerContext *ct
  *
  * # Safety
  * `ctx` must be a valid context pointer and `packet_bytes` must point to at
- * least `length` readable bytes. `user_data` is passed through unchanged.
+ * least `length` readable bytes that are not modified until the call returns,
+ * including from `callback`. `user_data` is passed through unchanged.
  */
 int32_t netflow_analyzer_decode_packet(const NetflowAnalyzerContext *ctx,
                                        const uint8_t *packet_bytes,
@@ -936,7 +937,8 @@ int32_t netflow_analyzer_decode_packet_from_addr_at(const NetflowAnalyzerContext
  * # Safety
  * `ctx` must be null or a valid context pointer; `exporter_key` must be null
  * or point to 16 readable bytes; `packet_bytes` must be null or point to
- * `length` readable bytes.
+ * `length` readable bytes that are not modified until the call returns,
+ * including from `callback`.
  */
 int32_t netflow_analyzer_decode_fields_from_addr_at(const NetflowAnalyzerContext *ctx,
                                                     const uint8_t *exporter_key,
