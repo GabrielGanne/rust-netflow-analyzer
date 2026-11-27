@@ -702,8 +702,8 @@ NetflowAnalyzerStats netflow_analyzer_get_stats(const NetflowAnalyzerContext *ct
 /**
  * Core processing entry point called by C worker threads when a datagram
  * arrives. Returns the number of data records decoded, or a negative error
- * code (`-1` invalid arguments, `-2` malformed packet, `-3` clock rejection,
- * `-4` internal error / caught panic).
+ * code (`-1` invalid arguments, including a `length` above `INT32_MAX`, `-2`
+ * malformed packet, `-3` clock rejection, `-4` internal error / caught panic).
  *
  * # Safety
  * `ctx` must be a valid context pointer and `packet_bytes` must point to at
@@ -756,8 +756,9 @@ int32_t netflow_analyzer_process_packet_from_at(const NetflowAnalyzerContext *ct
  * Decode-only entry point: parses a datagram and invokes `callback` once per
  * decoded data record, **without** aggregating into the flow cache. Template
  * state is still updated (it is required to decode). Returns the number of data
- * records decoded, or a negative error code (`-1` invalid arguments, `-2`
- * malformed packet, `-3` clock rejection, `-4` internal error / caught panic).
+ * records decoded, or a negative error code (`-1` invalid arguments, including
+ * a `length` above `INT32_MAX`, `-2` malformed packet, `-3` clock rejection,
+ * `-4` internal error / caught panic).
  *
  * This lets a host run the parser as an independent stage and feed its own
  * aggregator, mirroring the local `netflow-parser` node.
@@ -931,8 +932,9 @@ int32_t netflow_analyzer_decode_packet_from_addr_at(const NetflowAnalyzerContext
  * records again. Added in ABI version 5.
  *
  * Returns the number of records delivered to `callback`, options records
- * included (so `0` for a NetFlow v5 packet), `-1` on a null argument, `-2` on a malformed packet, `-3` when
- * the clock check drops the packet, and `-4` on an internal error.
+ * included (so `0` for a NetFlow v5 packet), `-1` on a null argument or a
+ * `length` above `INT32_MAX`, `-2` on a malformed packet, `-3` when the clock
+ * check drops the packet, and `-4` on an internal error.
  *
  * # Safety
  * `ctx` must be null or a valid context pointer; `exporter_key` must be null

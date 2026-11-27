@@ -465,6 +465,18 @@ fn guard_ffi<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(on_panic)
 }
 
+/// Borrows a C packet buffer, or `None` when `length` exceeds `i32::MAX`.
+/// Every decoded record consumes at least one byte, so this bound keeps the
+/// record count returned to C representable as a non-negative `i32`.
+///
+/// # Safety
+/// `packet_bytes` must be non-null and point to at least `length` readable
+/// bytes that are not modified for the lifetime of the returned slice.
+unsafe fn packet_slice<'a>(packet_bytes: *const u8, length: u32) -> Option<&'a [u8]> {
+    (length <= i32::MAX as u32)
+        .then(|| unsafe { std::slice::from_raw_parts(packet_bytes, length as usize) })
+}
+
 /// A zeroed telemetry snapshot, returned when there is no context to query.
 fn zeroed_stats() -> NetflowAnalyzerStats {
     NetflowAnalyzerStats {
@@ -502,8 +514,8 @@ pub unsafe extern "C" fn netflow_analyzer_get_stats(
 
 /// Core processing entry point called by C worker threads when a datagram
 /// arrives. Returns the number of data records decoded, or a negative error
-/// code (`-1` invalid arguments, `-2` malformed packet, `-3` clock rejection,
-/// `-4` internal error / caught panic).
+/// code (`-1` invalid arguments, including a `length` above `INT32_MAX`, `-2`
+/// malformed packet, `-3` clock rejection, `-4` internal error / caught panic).
 ///
 /// # Safety
 /// `ctx` must be a valid context pointer and `packet_bytes` must point to at
@@ -518,7 +530,9 @@ pub unsafe extern "C" fn netflow_analyzer_process_packet(
         if ctx.is_null() || packet_bytes.is_null() || (*ctx).callback.is_none() {
             return -1;
         }
-        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let Some(data) = packet_slice(packet_bytes, length) else {
+            return -1;
+        };
         match (*ctx).internal.process_packet(data) {
             Ok(records) => records as i32,
             Err(PacketError::ClockSkewExceeded) => -3,
@@ -543,7 +557,9 @@ pub unsafe extern "C" fn netflow_analyzer_process_packet_at(
         if ctx.is_null() || packet_bytes.is_null() || (*ctx).callback.is_none() {
             return -1;
         }
-        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let Some(data) = packet_slice(packet_bytes, length) else {
+            return -1;
+        };
         match (*ctx).internal.process_packet_at(data, receipt_time_ns) {
             Ok(records) => records as i32,
             Err(PacketError::ClockSkewExceeded) => -3,
@@ -570,7 +586,9 @@ pub unsafe extern "C" fn netflow_analyzer_process_packet_from(
         if ctx.is_null() || packet_bytes.is_null() || (*ctx).callback.is_none() {
             return -1;
         }
-        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let Some(data) = packet_slice(packet_bytes, length) else {
+            return -1;
+        };
         match (*ctx)
             .internal
             .process_packet_from(exporter_key.into(), data)
@@ -599,7 +617,9 @@ pub unsafe extern "C" fn netflow_analyzer_process_packet_from_at(
         if ctx.is_null() || packet_bytes.is_null() || (*ctx).callback.is_none() {
             return -1;
         }
-        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let Some(data) = packet_slice(packet_bytes, length) else {
+            return -1;
+        };
         match (*ctx)
             .internal
             .process_packet_from_at(exporter_key.into(), data, receipt_time_ns)
@@ -614,8 +634,9 @@ pub unsafe extern "C" fn netflow_analyzer_process_packet_from_at(
 /// Decode-only entry point: parses a datagram and invokes `callback` once per
 /// decoded data record, **without** aggregating into the flow cache. Template
 /// state is still updated (it is required to decode). Returns the number of data
-/// records decoded, or a negative error code (`-1` invalid arguments, `-2`
-/// malformed packet, `-3` clock rejection, `-4` internal error / caught panic).
+/// records decoded, or a negative error code (`-1` invalid arguments, including
+/// a `length` above `INT32_MAX`, `-2` malformed packet, `-3` clock rejection,
+/// `-4` internal error / caught panic).
 ///
 /// This lets a host run the parser as an independent stage and feed its own
 /// aggregator, mirroring the local `netflow-parser` node.
@@ -640,7 +661,9 @@ pub unsafe extern "C" fn netflow_analyzer_decode_packet(
         let Some(callback) = callback else {
             return -1;
         };
-        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let Some(data) = packet_slice(packet_bytes, length) else {
+            return -1;
+        };
         let mut sink = |exporter: ExporterKey, scope: Scope, fields: &FlowFields| {
             let record = fields.to_ffi(exporter, scope);
             callback(
@@ -679,7 +702,9 @@ pub unsafe extern "C" fn netflow_analyzer_decode_packet_at(
         let Some(callback) = callback else {
             return -1;
         };
-        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let Some(data) = packet_slice(packet_bytes, length) else {
+            return -1;
+        };
         let mut sink = |exporter: ExporterKey, scope: Scope, fields: &FlowFields| {
             let record = fields.to_ffi(exporter, scope);
             callback(
@@ -722,7 +747,9 @@ pub unsafe extern "C" fn netflow_analyzer_decode_packet_from(
         let Some(callback) = callback else {
             return -1;
         };
-        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let Some(data) = packet_slice(packet_bytes, length) else {
+            return -1;
+        };
         let mut sink = |exporter: ExporterKey, scope: Scope, fields: &FlowFields| {
             let record = fields.to_ffi(exporter, scope);
             callback(
@@ -765,7 +792,9 @@ pub unsafe extern "C" fn netflow_analyzer_decode_packet_from_at(
         let Some(callback) = callback else {
             return -1;
         };
-        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let Some(data) = packet_slice(packet_bytes, length) else {
+            return -1;
+        };
         let mut sink = |exporter: ExporterKey, scope: Scope, fields: &FlowFields| {
             let record = fields.to_ffi(exporter, scope);
             callback(
@@ -947,7 +976,9 @@ pub unsafe extern "C" fn netflow_analyzer_process_packet_from_addr_at(
         {
             return -1;
         }
-        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let Some(data) = packet_slice(packet_bytes, length) else {
+            return -1;
+        };
         match (*ctx).internal.process_packet_from_at(
             exporter_key_from_bytes(exporter_key),
             data,
@@ -983,7 +1014,9 @@ pub unsafe extern "C" fn netflow_analyzer_decode_packet_from_addr_at(
         let Some(callback) = callback else {
             return -1;
         };
-        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let Some(data) = packet_slice(packet_bytes, length) else {
+            return -1;
+        };
         let mut sink = |exporter: ExporterKey, scope: Scope, fields: &FlowFields| {
             let record = fields.to_ffi(exporter, scope);
             callback(
@@ -1049,8 +1082,9 @@ fn field_to_ffi(field: &Field<'_>) -> NetflowAnalyzerField {
 /// records again. Added in ABI version 5.
 ///
 /// Returns the number of records delivered to `callback`, options records
-/// included (so `0` for a NetFlow v5 packet), `-1` on a null argument, `-2` on a malformed packet, `-3` when
-/// the clock check drops the packet, and `-4` on an internal error.
+/// included (so `0` for a NetFlow v5 packet), `-1` on a null argument or a
+/// `length` above `INT32_MAX`, `-2` on a malformed packet, `-3` when the clock
+/// check drops the packet, and `-4` on an internal error.
 ///
 /// # Safety
 /// `ctx` must be null or a valid context pointer; `exporter_key` must be null
@@ -1074,7 +1108,9 @@ pub unsafe extern "C" fn netflow_analyzer_decode_fields_from_addr_at(
         let Some(callback) = callback else {
             return -1;
         };
-        let data = std::slice::from_raw_parts(packet_bytes, length as usize);
+        let Some(data) = packet_slice(packet_bytes, length) else {
+            return -1;
+        };
         let mut fields = Vec::new();
         let mut sink = |exporter: ExporterKey, scope: Scope, record: &DataRecord<'_>| {
             fields.clear();
@@ -1832,6 +1868,16 @@ mod tests {
     }
 
     #[test]
+    fn packet_slice_rejects_lengths_above_i32_max() {
+        let bytes = [0u8; 4];
+        unsafe {
+            assert_eq!(packet_slice(bytes.as_ptr(), 4), Some(&bytes[..]));
+            assert_eq!(packet_slice(bytes.as_ptr(), i32::MAX as u32 + 1), None);
+            assert_eq!(packet_slice(bytes.as_ptr(), u32::MAX), None);
+        }
+    }
+
+    #[test]
     fn decode_fields_exposes_every_field_with_iana_metadata() {
         let ctx = unsafe { netflow_analyzer_create(ptr::null(), None, ptr::null_mut()) };
         let mut key = [0u8; 16];
@@ -1892,6 +1938,21 @@ mod tests {
                     key.as_ptr(),
                     ptr::null(),
                     0,
+                    0,
+                    Some(capture_fields_cb),
+                    ptr::null_mut(),
+                )
+            },
+            -1
+        );
+        let packet = v9_packet();
+        assert_eq!(
+            unsafe {
+                netflow_analyzer_decode_fields_from_addr_at(
+                    ctx,
+                    key.as_ptr(),
+                    packet.as_ptr(),
+                    i32::MAX as u32 + 1,
                     0,
                     Some(capture_fields_cb),
                     ptr::null_mut(),

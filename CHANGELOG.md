@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Field-level decode-only path exposing every field of NetFlow v9 and IPFIX data and options records, including unknown and enterprise-specific elements, with their IANA metadata (for NetFlow v9, only field types 1-127, which RFC 7012 keeps compatible with IANA): `FlowContext::decode_fields_from_at` (`DataRecord`, `Field`) and, in C ABI version 5, `netflow_analyzer_decode_fields_from_addr_at` (`NetflowAnalyzerDataRecord`, `NetflowAnalyzerField`). Both return the number of records delivered, options records included; statistics are updated as on the other decode entry points, so options records count in `options_records_processed` and NetFlow v5 records, which are not delivered, still count in `data_records_processed`.
 
 ### Changed
+- C ABI packet entry points reject a `length` above `INT32_MAX` with `-1` before decoding, so the returned record count can no longer overflow `int32_t`.
 - C ABI version bumped to 5 for the new field-level decode entry point and structs; existing layouts and signatures are unchanged.
 - The decoder's hand-written Information Element identifiers are replaced by the generated `elements` constants.
 - Documentation: the README is an overview that links to the docs and examples. Threading and lifecycle rules moved to `docs/architecture.md`, FFI error codes and panic handling to `ffi/README.md`, and input limits to `docs/deployment-hardening.md`.

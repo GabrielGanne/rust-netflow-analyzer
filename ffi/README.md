@@ -53,7 +53,9 @@ points counts its records twice.
 ## Error codes and panics
 
 Integer-returning functions return `-1` for invalid arguments, `-2` for a
-malformed packet, and `-3` for a clock-skew rejection. Every entry point
+malformed packet, and `-3` for a clock-skew rejection. Packet entry points
+treat a `length` above `INT32_MAX` as an invalid argument and decode nothing,
+so their record count always fits the `int32_t` return value. Every entry point
 is guarded with `catch_unwind`, so a panic never unwinds across `extern "C"`: a
 caught panic makes packet processing and decoding, `netflow_analyzer_age_at`,
 and purge return `-4` (internal error), `netflow_analyzer_create` return null,
