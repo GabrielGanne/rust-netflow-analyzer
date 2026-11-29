@@ -2,6 +2,7 @@
 *.o
 target
 examples/c_integration/demo
+examples/c_integration/demo-shared
 
 # external tool files
 *.swp

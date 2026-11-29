@@ -11,6 +11,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [lib]
+name = "netflow_analyzer"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]

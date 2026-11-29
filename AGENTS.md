@@ -31,6 +31,7 @@ Human-facing details live in `README.md`, `CONTRIBUTING.md`, and `docs/`.
 
 - After changing types in `ffi/src/lib.rs`, run `make header` and commit the regenerated header.
 - Add struct fields by consuming `reserved` slots and bumping `NETFLOW_ANALYZER_ABI_VERSION`.
+- The shared library SONAME is `libnetflow_analyzer.so.<ABI version>` (set by `ffi/build.rs`), so every ABI bump also changes the SONAME.
 - Keep `examples/c_integration/abi_checks.c` and `tools/check_symbols.sh` in sync.
 - Update `CHANGELOG.md` under `[Unreleased]` for user-facing changes.
 

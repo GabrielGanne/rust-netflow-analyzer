@@ -7,7 +7,11 @@ set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cargo="${CARGO:-cargo}"
-lib="$repo_root/target/release/libnetflow_analyzer_ffi.a"
+# Cargo's target directory, honoring CARGO_TARGET_DIR and build.target-dir.
+target_dir=$("$cargo" metadata --manifest-path "$repo_root/Cargo.toml" --format-version 1 \
+    --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+lib="$target_dir/release/libnetflow_analyzer.a"
+shared="$target_dir/release/libnetflow_analyzer.so"
 
 if ! command -v nm >/dev/null 2>&1; then
     echo "check_symbols: nm not found; skipping exported-symbol check" >&2
@@ -72,3 +76,18 @@ if [ "$status" -ne 0 ]; then
 fi
 
 echo "check_symbols: exported symbols exactly match the ${#expected_sorted[@]} expected"
+
+# The SONAME must carry the ABI version, so an ABI bump never replaces the
+# library an already linked application loads.
+if command -v readelf >/dev/null 2>&1; then
+    abi=$(sed -n 's/^pub const NETFLOW_ANALYZER_ABI_VERSION: u32 = \([0-9]*\);/\1/p' \
+        "$repo_root/ffi/src/lib.rs")
+    soname=$(readelf -d "$shared" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
+    if [ "$soname" != "libnetflow_analyzer.so.$abi" ]; then
+        echo "check_symbols: FAILED - SONAME '$soname', expected 'libnetflow_analyzer.so.$abi'" >&2
+        exit 1
+    fi
+    echo "check_symbols: SONAME is $soname"
+else
+    echo "check_symbols: readelf not found; skipping SONAME check" >&2
+fi

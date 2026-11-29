@@ -27,6 +27,20 @@ make install PREFIX=/usr/local
 pkg-config --cflags --libs netflow-analyzer
 ```
 
+The shared library is installed as `libnetflow_analyzer.so.<ABI>`, its SONAME,
+with a `libnetflow_analyzer.so` development symlink used at link time. An
+application records the SONAME, so installing a library with a new ABI
+version leaves the one it was linked against in place. Run `ldconfig` after
+installing into a system library directory. `make uninstall` removes its own
+`libnetflow_analyzer.so.<ABI>`, and the development files (header, static
+archive, symlink, pkg-config file) only when the symlink points to that ABI.
+
+`make release` also creates `libnetflow_analyzer.so.<ABI>` next to Cargo's
+`libnetflow_analyzer.so` (in `target/release`, or the release directory of a
+custom `CARGO_TARGET_DIR` / `build.target-dir`), so an application linked
+directly against the build directory finds the SONAME it recorded. A plain
+`cargo build --release` does not create that link.
+
 ## Packet metadata
 
 `netflow_analyzer_process`, `netflow_analyzer_decode`, and

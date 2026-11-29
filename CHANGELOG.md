@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | `netflow_analyzer_decode_packet{,_at,_from,_from_at,_from_addr_at}` | `netflow_analyzer_decode(ctx, bytes, len, &meta, cb, user_data)` |
 
   `PacketMeta::now()` / `PacketMeta::at(ns)` select the receipt time and `.exporter(key)` the exporter. In C, zero a `NetflowAnalyzerPacketMeta`, set the 16-byte big-endian `exporter_key` (a 64-bit key `k` has its first 8 bytes zero), and set `receipt_time_ns` with `NETFLOW_ANALYZER_META_RECEIPT_TIME` for a capture timestamp.
+- **Breaking:** the C library is renamed from `libnetflow_analyzer_ffi` to `libnetflow_analyzer` (link with `-lnetflow_analyzer`; `pkg-config netflow-analyzer` users are unaffected), and the shared library now has the SONAME `libnetflow_analyzer.so.<ABI version>`. `make install` installs it under that name with a `libnetflow_analyzer.so` development symlink, so a library with a new ABI version no longer replaces the one an existing application was linked against.
 - **Breaking:** `NetflowAnalyzerRecordCallback` drops its leading `observation_domain_id` argument, which duplicated `record->observation_domain`; it now has the same signature as the flow callback.
 - C ABI packet entry points reject a `length` above `INT32_MAX` with `-1` before decoding, so the returned record count can no longer overflow `int32_t`.
 - C ABI version bumped to 6 for the consolidated entry points, the packet metadata struct, the record callback signature, and the field-level decode structs (ABI version 5 was never released).
