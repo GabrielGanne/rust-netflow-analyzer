@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Tests for the decode-only path (`decode_packet` / `decode_packet_at`), which
+//! Tests for the decode-only path (`FlowContext::decode`), which
 //! emits one record per decoded data record through a sink and never touches the
 //! flow cache. This is the split that lets the parser drive an external
 //! aggregator.
@@ -12,7 +12,7 @@ mod common;
 use common::{flowset, ipfix_header, packet, sample_v5_packet, sample_v9_packet, Builder};
 use netflow_analyzer_core::elements;
 use netflow_analyzer_core::records::FlowFields;
-use netflow_analyzer_core::{FlowContext, Scope, SINGLE_EXPORTER};
+use netflow_analyzer_core::{ExporterKey, FlowContext, PacketMeta, Scope, SINGLE_EXPORTER};
 
 #[test]
 fn decode_emits_per_record_without_caching() {
@@ -20,9 +20,13 @@ fn decode_emits_per_record_without_caching() {
 
     let mut collected: Vec<(u32, FlowFields)> = Vec::new();
     let processed = ctx
-        .decode_packet(&sample_v9_packet(), &mut |domain, fields| {
-            collected.push((domain, *fields));
-        })
+        .decode(
+            &sample_v9_packet(),
+            PacketMeta::now(),
+            &mut |_, scope, fields| {
+                collected.push((scope.observation_domain(), *fields));
+            },
+        )
         .expect("parse ok");
 
     assert_eq!(processed, 1, "one data record decoded");
@@ -58,12 +62,14 @@ fn decode_does_not_accumulate_across_calls() {
 
     let mut count = 0usize;
     let mut last = FlowFields::default();
-    let mut sink = |_domain: u32, fields: &FlowFields| {
+    let mut sink = |_: ExporterKey, _: Scope, fields: &FlowFields| {
         count += 1;
         last = *fields;
     };
-    ctx.decode_packet(&packet, &mut sink).expect("parse ok");
-    ctx.decode_packet(&packet, &mut sink).expect("parse ok");
+    ctx.decode(&packet, PacketMeta::now(), &mut sink)
+        .expect("parse ok");
+    ctx.decode(&packet, PacketMeta::now(), &mut sink)
+        .expect("parse ok");
 
     assert_eq!(count, 2, "each record surfaced separately");
     assert_eq!(last.bytes, 1500, "no accumulation on the decode path");
@@ -77,7 +83,9 @@ fn decode_v5_reports_zero_domain() {
 
     let mut domains = Vec::new();
     let processed = ctx
-        .decode_packet(&packet, &mut |domain, _fields| domains.push(domain))
+        .decode(&packet, PacketMeta::now(), &mut |_, scope, _fields| {
+            domains.push(scope.observation_domain())
+        })
         .expect("parse ok");
 
     assert_eq!(processed, 1);
@@ -110,7 +118,7 @@ fn decode_counts_options_records_but_never_emits_them() {
     let ctx = FlowContext::new();
     let mut emitted = 0usize;
     let processed = ctx
-        .decode_packet(&b.buf, &mut |_d, _f| emitted += 1)
+        .decode(&b.buf, PacketMeta::now(), &mut |_, _d, _f| emitted += 1)
         .expect("parse ok");
 
     assert_eq!(processed, 0, "options records are not flows");
@@ -125,10 +133,9 @@ type VisitedRecord = (Scope, u16, bool, Vec<VisitedField>);
 fn visit_fields(ctx: &FlowContext, bytes: &[u8]) -> (usize, Vec<VisitedRecord>) {
     let mut records = Vec::new();
     let decoded = ctx
-        .decode_fields_from_at(
-            SINGLE_EXPORTER,
+        .decode_fields(
             bytes,
-            1_700_000_000_000_000_000,
+            PacketMeta::at(1_700_000_000_000_000_000).exporter(SINGLE_EXPORTER),
             &mut |_, scope, record| {
                 let mut fields = Vec::new();
                 record.for_each_field(|field| {

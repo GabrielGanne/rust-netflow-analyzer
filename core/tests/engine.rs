@@ -15,7 +15,7 @@ use netflow_analyzer_core::cache::AgingConfig;
 use netflow_analyzer_core::clock::ClockConfig;
 use netflow_analyzer_core::records::FlowRecord;
 use netflow_analyzer_core::scope::{Scope, SINGLE_EXPORTER};
-use netflow_analyzer_core::{EngineConfig, FlowContext, PacketError};
+use netflow_analyzer_core::{EngineConfig, FlowContext, PacketError, PacketMeta};
 
 #[test]
 fn rejects_unknown_version() {
@@ -23,7 +23,10 @@ fn rejects_unknown_version() {
     let mut bogus = vec![0xFF, 0xFF];
     bogus.extend_from_slice(&[0u8; 20]);
 
-    assert_eq!(ctx.process_packet(&bogus), Err(PacketError::InvalidHeader));
+    assert_eq!(
+        ctx.process(&bogus, PacketMeta::now()),
+        Err(PacketError::InvalidHeader)
+    );
     assert_eq!(ctx.stats().pkts_parse_error, 1);
     assert_eq!(ctx.stats().pkts_parsed, 0);
 }
@@ -31,7 +34,10 @@ fn rejects_unknown_version() {
 #[test]
 fn empty_input_is_malformed() {
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet(&[]), Err(PacketError::InvalidHeader));
+    assert_eq!(
+        ctx.process(&[], PacketMeta::now()),
+        Err(PacketError::InvalidHeader)
+    );
     assert_eq!(ctx.stats().pkts_parse_error, 1);
     assert_eq!(ctx.stats().pkts_parsed, 0);
 }
@@ -75,7 +81,7 @@ fn cache_cap_drops_excess_flows() {
     b.put(1111, 2).put(6, 1);
     b.put(2222, 2).put(6, 1);
 
-    let processed = ctx.process_packet(&b.buf).expect("parse ok");
+    let processed = ctx.process(&b.buf, PacketMeta::now()).expect("parse ok");
     assert_eq!(processed, 2, "both records decoded");
     assert_eq!(ctx.active_flows(), 1, "cap keeps only one flow");
     assert_eq!(ctx.stats().flows_dropped, 1);
@@ -83,7 +89,7 @@ fn cache_cap_drops_excess_flows() {
 
 /// End-to-end proof that the flow cap bounds heap growth when a hostile or
 /// high-volume exporter floods the engine with unique flows through the real
-/// `process_packet` path. This is the meaningful OOM-tolerance property: the
+/// `process` path. This is the meaningful OOM-tolerance property: the
 /// only structure that grows over the process lifetime is hard-capped.
 #[test]
 fn flow_cap_bounds_growth_under_flood() {
@@ -105,7 +111,7 @@ fn flow_cap_bounds_growth_under_flood() {
         .collect();
     let packet = sample_v5_packet(&records);
 
-    let processed = ctx.process_packet(&packet).expect("parse ok");
+    let processed = ctx.process(&packet, PacketMeta::now()).expect("parse ok");
 
     assert_eq!(processed, FLOOD, "every record decodes");
     assert_eq!(ctx.active_flows(), CAP, "cache never exceeds the hard cap");
@@ -151,7 +157,7 @@ fn template_cap_bounds_growth_under_flood() {
             .put(4, 2); // length
     }
 
-    ctx.process_packet(&b.buf).expect("parse ok");
+    ctx.process(&b.buf, PacketMeta::now()).expect("parse ok");
 
     assert_eq!(ctx.stats().templates_received, FLOOD as u64);
     assert_eq!(
@@ -173,7 +179,8 @@ fn background_aging_evicts_and_emits() {
     };
     let ctx = FlowContext::with_config(cfg);
 
-    ctx.process_packet(&sample_v9_packet()).expect("parse ok");
+    ctx.process(&sample_v9_packet(), PacketMeta::now())
+        .expect("parse ok");
 
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);
@@ -204,7 +211,7 @@ fn clock_check_drops_skewed_packet_and_tracks_domain() {
     let ctx = FlowContext::with_config(cfg);
     let export_ns = 1_700_000_000_000_000_000;
 
-    let result = ctx.process_packet_at(&sample_v9_packet(), export_ns + 11);
+    let result = ctx.process(&sample_v9_packet(), PacketMeta::at(export_ns + 11));
     assert_eq!(result, Err(PacketError::ClockSkewExceeded));
     assert_eq!(ctx.stats().clock_dropped_packets, 1);
     assert_eq!(ctx.stats().clock_fallback_packets, 0);
@@ -233,7 +240,7 @@ fn clock_fallback_preserves_original_and_rebases_effective_times() {
     let receipt_ns = export_ns + 1_000_000_000;
 
     assert_eq!(
-        ctx.process_packet_at(&sample_v9_packet(), receipt_ns),
+        ctx.process(&sample_v9_packet(), PacketMeta::at(receipt_ns)),
         Ok(1)
     );
     assert_eq!(ctx.stats().clock_dropped_packets, 0);
@@ -256,9 +263,9 @@ fn clock_state_is_independent_per_domain() {
     let mut second = sample_v9_packet();
     second[16..20].copy_from_slice(&43_u32.to_be_bytes());
 
-    ctx.process_packet_at(&first, 1_700_000_001_000_000_000)
+    ctx.process(&first, PacketMeta::at(1_700_000_001_000_000_000))
         .unwrap();
-    ctx.process_packet_at(&second, 1_700_000_002_000_000_000)
+    ctx.process(&second, PacketMeta::at(1_700_000_002_000_000_000))
         .unwrap();
 
     assert_eq!(ctx.active_clocks(), 2);
@@ -284,8 +291,8 @@ fn distinct_exporters_do_not_share_state() {
     let ctx = FlowContext::new();
     let packet = sample_v9_packet();
 
-    assert_eq!(ctx.process_packet_from(1, &packet), Ok(1));
-    assert_eq!(ctx.process_packet_from(2, &packet), Ok(1));
+    assert_eq!(ctx.process(&packet, PacketMeta::now().exporter(1)), Ok(1));
+    assert_eq!(ctx.process(&packet, PacketMeta::now().exporter(2)), Ok(1));
 
     assert_eq!(ctx.active_templates(), 2, "templates are per-exporter");
     assert_eq!(ctx.active_clocks(), 2, "clocks are per-exporter");
@@ -314,8 +321,8 @@ fn purge_exporter_emits_flows_then_drops_template_and_clock_state() {
     let ctx = FlowContext::new();
     let packet = sample_v9_packet();
 
-    assert_eq!(ctx.process_packet_from(1, &packet), Ok(1));
-    assert_eq!(ctx.process_packet_from(2, &packet), Ok(1));
+    assert_eq!(ctx.process(&packet, PacketMeta::now().exporter(1)), Ok(1));
+    assert_eq!(ctx.process(&packet, PacketMeta::now().exporter(2)), Ok(1));
     assert_eq!(ctx.active_flows(), 2);
     assert_eq!(ctx.active_templates(), 2);
     assert_eq!(ctx.active_clocks(), 2);
@@ -345,7 +352,7 @@ fn purge_exporter_emits_flows_then_drops_template_and_clock_state() {
 
     // The purged key starts fresh: its template must be resent before its data
     // decodes again (proving the old cached template really was dropped).
-    assert_eq!(ctx.process_packet_from(1, &packet), Ok(1));
+    assert_eq!(ctx.process(&packet, PacketMeta::now().exporter(1)), Ok(1));
     assert_eq!(ctx.active_templates(), 2);
     assert_eq!(ctx.active_clocks(), 2);
 }
@@ -365,7 +372,8 @@ fn stop_aging_from_within_callback_does_not_deadlock() {
         ..EngineConfig::default()
     };
     let ctx = Arc::new(FlowContext::with_config(cfg));
-    ctx.process_packet(&sample_v9_packet()).expect("parse ok");
+    ctx.process(&sample_v9_packet(), PacketMeta::now())
+        .expect("parse ok");
 
     // Signalled only *after* the re-entrant stop returns, so a self-join
     // deadlock would never send.

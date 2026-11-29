@@ -26,6 +26,7 @@ include = [
     "NetflowAnalyzerDataRecord",
     "NetflowAnalyzerField",
     "NetflowAnalyzerFlowRecord",
+    "NetflowAnalyzerPacketMeta",
     "NetflowAnalyzerStats",
 ]
 # Internal core types that are reachable through the parsed dependency but are

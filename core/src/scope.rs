@@ -22,10 +22,9 @@
 /// A 64-bit key `k` is the same key as the 128-bit value `k` (upper half zero).
 pub type ExporterKey = u128;
 
-/// Reserved key used by the single-exporter convenience entry points
-/// (`process_packet` / `decode_packet`). Callers handling more than one exporter
-/// must supply their own distinct keys and must not mix unrelated exporters
-/// under this value.
+/// Reserved key used when a [`crate::PacketMeta`] names no exporter. Callers
+/// handling more than one exporter must supply their own distinct keys and
+/// must not mix unrelated exporters under this value.
 pub const SINGLE_EXPORTER: ExporterKey = 0;
 
 /// Protocol-tagged observation scope.
@@ -60,8 +59,8 @@ pub const SCOPE_PROTOCOL_IPFIX: u8 = 1;
 pub const SCOPE_PROTOCOL_V5: u8 = 2;
 
 impl Scope {
-    /// Observation domain reported to the legacy domain-only decode sink: the
-    /// v9/IPFIX domain, or `0` for NetFlow v5 (which has no observation domain).
+    /// Observation domain of the scope: the v9/IPFIX domain, or `0` for
+    /// NetFlow v5 (which has no observation domain).
     pub fn observation_domain(&self) -> u32 {
         match self {
             Scope::V9Domain(d) | Scope::IpfixDomain(d) => *d,

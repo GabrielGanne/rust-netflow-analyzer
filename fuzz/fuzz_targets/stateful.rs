@@ -12,7 +12,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use netflow_analyzer_core::{EngineConfig, FlowContext};
+use netflow_analyzer_core::{EngineConfig, FlowContext, PacketMeta};
 
 const T0: u64 = 1_700_000_000_000_000_000;
 const SECOND: u64 = 1_000_000_000;
@@ -35,7 +35,7 @@ fuzz_target!(|data: &[u8]| {
         if packet.is_empty() {
             ctx.age_at(now, |_| {});
         } else {
-            let _ = ctx.process_packet_at(packet, now);
+            let _ = ctx.process(packet, PacketMeta::at(now));
         }
         assert!(ctx.active_flows() <= 64);
         assert!(ctx.active_templates() <= 16);

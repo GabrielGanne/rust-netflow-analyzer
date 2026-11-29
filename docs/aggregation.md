@@ -109,7 +109,7 @@ Idle eviction and active rollover run on the **background aging worker**, which
 is not automatic for every entry point: the C API's `netflow_analyzer_create`
 starts it, but a direct Rust caller of `FlowContext::new` / `with_config` must
 call `start_aging` (or `try_start_aging`) itself — otherwise only `flush` and
-`purge_exporter` ever emit. `process_packet` alone never triggers timeouts.
+`purge_exporter` ever emit. `process` alone never triggers timeouts.
 
 Options data records are **not** flows: they are decoded for their exporter
 metadata (for example sampling configuration) and counted separately, never

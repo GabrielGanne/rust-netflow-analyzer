@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Deterministic aging driven by caller timestamps (`*_at` + `age_at`),
-//! aging-thread lifecycle, and concurrent ingestion, flushing, and aging
-//! against the bounded caches.
+//! Deterministic aging driven by caller timestamps (`PacketMeta::at` +
+//! `age_at`), aging-thread lifecycle, and concurrent ingestion, flushing, and
+//! aging against the bounded caches.
 
 mod common;
 
@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use common::{sample_v5_packet, sample_v9_packet, V5Flow};
 use netflow_analyzer_core::cache::AgingConfig;
-use netflow_analyzer_core::{EngineConfig, FlowContext};
+use netflow_analyzer_core::{EngineConfig, FlowContext, PacketMeta};
 
 const T0: u64 = 1_700_000_000_000_000_000;
 const SECOND: u64 = 1_000_000_000;
@@ -48,9 +48,9 @@ fn idle_timeout_boundaries_follow_receipt_time() {
     for (name, after, evicted) in cases {
         let ctx = FlowContext::with_config(aging(30, 3600));
         let packet = sample_v5_packet(&[flow(1, 100)]);
-        ctx.process_packet_at(&packet, T0).expect("parse ok");
+        ctx.process(&packet, PacketMeta::at(T0)).expect("parse ok");
         // A later packet for the same flow refreshes its idle clock.
-        ctx.process_packet_at(&packet, T0 + 10 * SECOND)
+        ctx.process(&packet, PacketMeta::at(T0 + 10 * SECOND))
             .expect("parse ok");
 
         let emitted = ctx.age_at(T0 + (10 + after) * SECOND, |record| {
@@ -66,7 +66,7 @@ fn active_timeout_rolls_over_and_restarts_the_window() {
     let ctx = FlowContext::with_config(aging(3600, 60));
     let packet = sample_v5_packet(&[flow(1, 100)]);
     for second in [0, 20, 40] {
-        ctx.process_packet_at(&packet, T0 + second * SECOND)
+        ctx.process(&packet, PacketMeta::at(T0 + second * SECOND))
             .expect("parse ok");
     }
 
@@ -88,9 +88,9 @@ fn active_timeout_rolls_over_and_restarts_the_window() {
 fn time_moving_backwards_never_ages_early() {
     let ctx = FlowContext::with_config(aging(30, 60));
     let packet = sample_v5_packet(&[flow(1, 100)]);
-    ctx.process_packet_at(&packet, T0).expect("parse ok");
+    ctx.process(&packet, PacketMeta::at(T0)).expect("parse ok");
     // An out-of-order older packet must not pull the observation time back.
-    ctx.process_packet_at(&packet, T0 - 3600 * SECOND)
+    ctx.process(&packet, PacketMeta::at(T0 - 3600 * SECOND))
         .expect("parse ok");
 
     assert_eq!(ctx.age_at(0, |_| panic!("no flow is due")), 0);
@@ -109,10 +109,13 @@ fn templates_expire_on_receipt_time() {
     let data_only = [&packet[..20], &packet[20 + 36..]].concat();
 
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet_at(template_only, T0), Ok(0));
-    assert_eq!(ctx.process_packet_at(&data_only, T0 + lifetime - 1), Ok(1));
+    assert_eq!(ctx.process(template_only, PacketMeta::at(T0)), Ok(0));
     assert_eq!(
-        ctx.process_packet_at(&data_only, T0 + lifetime),
+        ctx.process(&data_only, PacketMeta::at(T0 + lifetime - 1)),
+        Ok(1)
+    );
+    assert_eq!(
+        ctx.process(&data_only, PacketMeta::at(T0 + lifetime)),
         Ok(0),
         "expired template no longer decodes"
     );
@@ -120,16 +123,16 @@ fn templates_expire_on_receipt_time() {
 
     // An out-of-order older refresh must not shorten the newer definition.
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet_at(template_only, T0), Ok(0));
+    assert_eq!(ctx.process(template_only, PacketMeta::at(T0)), Ok(0));
     assert_eq!(
-        ctx.process_packet_at(template_only, T0 - 3600 * SECOND),
+        ctx.process(template_only, PacketMeta::at(T0 - 3600 * SECOND)),
         Ok(0)
     );
-    assert_eq!(ctx.process_packet_at(&data_only, T0 + SECOND), Ok(1));
+    assert_eq!(ctx.process(&data_only, PacketMeta::at(T0 + SECOND)), Ok(1));
 
     // age_at also reclaims an expired template without any data traffic.
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet_at(template_only, T0), Ok(0));
+    assert_eq!(ctx.process(template_only, PacketMeta::at(T0)), Ok(0));
     ctx.age_at(T0 + lifetime - 1, |_| {});
     assert_eq!(ctx.active_templates(), 1);
     ctx.age_at(T0 + lifetime, |_| {});
@@ -139,7 +142,8 @@ fn templates_expire_on_receipt_time() {
 #[test]
 fn repeated_aging_start_stop_is_prompt_and_leak_free() {
     let ctx = FlowContext::with_config(aging(3600, 3600));
-    ctx.process_packet(&sample_v9_packet()).expect("parse ok");
+    ctx.process(&sample_v9_packet(), PacketMeta::now())
+        .expect("parse ok");
     let emitted = Arc::new(AtomicU64::new(0));
     for _ in 0..100 {
         let sink = emitted.clone();
@@ -179,7 +183,7 @@ fn ingest_concurrently(
                 for i in 0..packets {
                     let id = worker * flows_per_thread + i % flows_per_thread;
                     let packet = sample_v5_packet(&[flow(id, 1)]);
-                    ctx.process_packet_at(&packet, T0 + u64::from(i))
+                    ctx.process(&packet, PacketMeta::at(T0 + u64::from(i)))
                         .expect("parse ok");
                 }
             });
@@ -247,7 +251,7 @@ fn flow_cap_holds_under_concurrent_load() {
 
     // Flushing frees every slot, so new flows are admitted again.
     ctx.flush(|_| {});
-    ctx.process_packet_at(&sample_v5_packet(&[flow(u32::MAX, 1)]), T0)
+    ctx.process(&sample_v5_packet(&[flow(u32::MAX, 1)]), PacketMeta::at(T0))
         .expect("parse ok");
     assert_eq!(ctx.active_flows(), 1);
     assert_eq!(ctx.stats().flows_dropped, stats.flows_dropped);

@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use netflow_analyzer_core::{AgingConfig, EngineConfig, FlowContext, FlowRecord};
+use netflow_analyzer_core::{AgingConfig, EngineConfig, FlowContext, FlowRecord, PacketMeta};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Configure the engine with cache caps and aging timeouts
@@ -72,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 4. Ingest the datagram with an explicit exporter key
     let exporter_key = 1;
-    let count = ctx.process_packet_from(exporter_key, &packet)?;
+    let count = ctx.process(&packet, PacketMeta::now().exporter(exporter_key))?;
     println!("Processed {count} flow record(s)");
 
     // 5. Query live telemetry

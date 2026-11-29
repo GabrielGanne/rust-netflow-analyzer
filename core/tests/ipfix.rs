@@ -15,7 +15,7 @@ use common::{
 use netflow_analyzer_core::records::FlowRecord;
 use netflow_analyzer_core::sampling::{SamplerSelector, SamplingRatio};
 use netflow_analyzer_core::scope::{Scope, SINGLE_EXPORTER};
-use netflow_analyzer_core::{FlowContext, PacketError};
+use netflow_analyzer_core::{FlowContext, PacketError, PacketMeta};
 
 #[test]
 fn cumulative_counters_preserve_watermarks_across_active_rollover() {
@@ -48,7 +48,7 @@ fn cumulative_counters_preserve_watermarks_across_active_rollover() {
             ],
         );
         let now = start + step * 1_000_000_000;
-        assert_eq!(ctx.process_packet_at(&buf, now), Ok(1));
+        assert_eq!(ctx.process(&buf, PacketMeta::at(now)), Ok(1));
         ctx.age_at(now, |r| {
             emitted.borrow_mut().push((r.bytes, r.packets, r.present))
         });
@@ -90,7 +90,7 @@ fn delta_counters_take_precedence_over_totals_in_either_field_order() {
         );
         let ctx = FlowContext::new();
         assert_eq!(
-            ctx.decode_packet(&buf, &mut |_, f| {
+            ctx.decode(&buf, PacketMeta::now(), &mut |_, _, f| {
                 assert_eq!((f.bytes, f.packets), (20, 2));
                 assert_eq!(
                     f.present & (presence::BYTES_TOTAL | presence::PACKETS_TOTAL),
@@ -122,7 +122,7 @@ fn ipfix_uptime_uses_initialization_time_or_remains_absent() {
         );
         let ctx = FlowContext::new();
         assert_eq!(
-            ctx.decode_packet(&buf, &mut |_, f| {
+            ctx.decode(&buf, PacketMeta::now(), &mut |_, _, f| {
                 let expected = if with_init {
                     (1_699_999_910_000_000_000, 1_699_999_920_000_000_000)
                 } else {
@@ -168,9 +168,9 @@ fn cumulative_counters_are_differenced_before_sampling_reconfiguration() {
                 flowset(256, &record.buf),
             ],
         );
-        assert_eq!(ctx.process_packet(&buf), Ok(1));
+        assert_eq!(ctx.process(&buf, PacketMeta::now()), Ok(1));
         assert_eq!(
-            ctx.decode_packet(&buf, &mut |_, fields| {
+            ctx.decode(&buf, PacketMeta::now(), &mut |_, _, fields| {
                 assert_eq!(fields.bytes, total * interval);
                 assert_ne!(fields.present & presence::BYTES_TOTAL, 0);
                 let ffi = fields.to_ffi(SINGLE_EXPORTER, Scope::IpfixDomain(7));
@@ -200,7 +200,7 @@ fn ipfix_uptime_unwraps_at_the_export_time() {
     );
     let ctx = FlowContext::new();
     assert_eq!(
-        ctx.decode_packet(&buf, &mut |_, fields| {
+        ctx.decode(&buf, PacketMeta::now(), &mut |_, _, fields| {
             assert_eq!(
                 fields.start_time_ns,
                 (init_ms + (1u64 << 32) + 10_000) * 1_000_000
@@ -215,7 +215,7 @@ fn ipfix_uptime_unwraps_at_the_export_time() {
 fn decodes_ipfix_packet() {
     let ctx = FlowContext::new();
     let processed = ctx
-        .process_packet(&sample_ipfix_packet())
+        .process(&sample_ipfix_packet(), PacketMeta::now())
         .expect("parse ok");
     assert_eq!(processed, 1);
 
@@ -264,7 +264,7 @@ fn options_template_and_data_are_decoded_but_not_flows() {
 
     set_ipfix_total_length(&mut b.buf);
     let ctx = FlowContext::new();
-    let processed = ctx.process_packet(&b.buf).expect("parse ok");
+    let processed = ctx.process(&b.buf, PacketMeta::now()).expect("parse ok");
 
     assert_eq!(processed, 0);
     assert_eq!(ctx.active_flows(), 0);
@@ -338,7 +338,7 @@ fn options_sampling_scales_ipfix_flow_counters() {
 
     set_ipfix_total_length(&mut b.buf);
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet(&b.buf).expect("parse ok"), 1);
+    assert_eq!(ctx.process(&b.buf, PacketMeta::now()).expect("parse ok"), 1);
     assert_eq!(
         ctx.sampler_ratio(
             SINGLE_EXPORTER,
@@ -385,12 +385,15 @@ fn udp_template_withdrawals_are_ignored() {
     let template = [0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x08]; // 256: octetDeltaCount/8
     let data = 1500u64.to_be_bytes();
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet(&ipfix_message(&[(2, &template)])), Ok(0));
+    assert_eq!(
+        ctx.process(&ipfix_message(&[(2, &template)]), PacketMeta::now()),
+        Ok(0)
+    );
 
     let withdrawals: [&[u8]; 2] = [&[0x01, 0x00, 0x00, 0x00], &[0x00, 0x02, 0x00, 0x00]];
     for withdrawal in withdrawals {
         let msg = ipfix_message(&[(2, withdrawal), (256, &data)]);
-        assert_eq!(ctx.process_packet(&msg), Ok(1));
+        assert_eq!(ctx.process(&msg, PacketMeta::now()), Ok(1));
     }
     let stats = ctx.stats();
     assert_eq!(ctx.active_templates(), 1);
@@ -410,7 +413,10 @@ fn udp_options_template_withdrawals_are_ignored() {
     ];
     let data = [0, 0, 0, 7, 0, 0, 0x03, 0xE8];
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet(&ipfix_message(&[(3, &template)])), Ok(0));
+    assert_eq!(
+        ctx.process(&ipfix_message(&[(3, &template)]), PacketMeta::now()),
+        Ok(0)
+    );
 
     // Options withdrawals are 4 bytes (RFC 7011 §8.1); several in one Set must
     // stay aligned rather than being misread as a 6-byte options header.
@@ -418,7 +424,7 @@ fn udp_options_template_withdrawals_are_ignored() {
         0x01, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00,
     ];
     let msg = ipfix_message(&[(3, &withdrawals), (260, &data)]);
-    assert_eq!(ctx.process_packet(&msg), Ok(0));
+    assert_eq!(ctx.process(&msg, PacketMeta::now()), Ok(0));
 
     let stats = ctx.stats();
     assert_eq!(ctx.active_templates(), 1);
@@ -445,7 +451,7 @@ fn netflow_v9_template_set_ids_are_ignored() {
         (1, &v9_options),
         (260, &options_data),
     ]);
-    assert_eq!(ctx.process_packet(&msg), Ok(0));
+    assert_eq!(ctx.process(&msg, PacketMeta::now()), Ok(0));
     assert_eq!(ctx.active_templates(), 0);
 
     let replacement = [0x01, 0x00, 0x00, 0x01, 0x00, 0x04, 0x00, 0x04]; // 256: protocolIdentifier/4
@@ -454,7 +460,7 @@ fn netflow_v9_template_set_ids_are_ignored() {
         (0, &replacement),
         (256, &1500u64.to_be_bytes()),
     ]);
-    assert_eq!(ctx.process_packet(&msg), Ok(1));
+    assert_eq!(ctx.process(&msg, PacketMeta::now()), Ok(1));
 
     let stats = ctx.stats();
     assert_eq!(ctx.active_templates(), 1);
@@ -472,7 +478,7 @@ fn trailing_bytes_beyond_total_length_are_ignored() {
     packet.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03]);
 
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet(&packet), Ok(1));
+    assert_eq!(ctx.process(&packet, PacketMeta::now()), Ok(1));
     assert_eq!(ctx.stats().pkts_parsed, 1);
     assert_eq!(ctx.stats().pkts_parse_error, 0);
     assert_eq!(ctx.active_flows(), 1);
@@ -488,7 +494,7 @@ fn total_length_claiming_more_than_datagram_is_rejected() {
 
     let ctx = FlowContext::new();
     assert_eq!(
-        ctx.process_packet(&packet),
+        ctx.process(&packet, PacketMeta::now()),
         Err(PacketError::InconsistentIpfixLength)
     );
     assert_eq!(
@@ -508,7 +514,7 @@ fn total_length_below_header_is_rejected() {
 
     let ctx = FlowContext::new();
     assert_eq!(
-        ctx.process_packet(&packet),
+        ctx.process(&packet, PacketMeta::now()),
         Err(PacketError::InconsistentIpfixLength)
     );
     assert_eq!(ctx.stats().pkts_parse_error, 1);
@@ -525,7 +531,7 @@ fn total_length_that_truncates_a_set_is_rejected() {
 
     let ctx = FlowContext::new();
     assert_eq!(
-        ctx.process_packet(&packet),
+        ctx.process(&packet, PacketMeta::now()),
         Err(PacketError::InconsistentIpfixLength)
     );
     assert_eq!(ctx.stats().pkts_parsed, 0);
@@ -543,7 +549,7 @@ fn total_length_can_shorten_the_walk() {
 
     let ctx = FlowContext::new();
     assert_eq!(
-        ctx.process_packet(&packet),
+        ctx.process(&packet, PacketMeta::now()),
         Ok(0),
         "data set is beyond total_length"
     );

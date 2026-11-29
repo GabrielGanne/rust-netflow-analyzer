@@ -8,7 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use common::{flowset, ipfix_header, packet, sample_v5_packet, template_record, v9_header};
-use netflow_analyzer_core::FlowContext;
+use netflow_analyzer_core::{FlowContext, PacketMeta};
 
 thread_local! {
     static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
@@ -53,9 +53,13 @@ fn assert_no_allocations(ctx: &FlowContext, bytes: &[u8], expected: usize) {
     for aggregate in [false, true] {
         let operation = || {
             if aggregate {
-                ctx.process_packet_at(bytes, 1_700_000_000_000_000_000)
+                ctx.process(bytes, PacketMeta::at(1_700_000_000_000_000_000))
             } else {
-                ctx.decode_packet_at(bytes, 1_700_000_000_000_000_000, &mut |_, _| {})
+                ctx.decode(
+                    bytes,
+                    PacketMeta::at(1_700_000_000_000_000_000),
+                    &mut |_, _, _| {},
+                )
             }
         };
         assert_eq!(operation(), Ok(expected));
@@ -90,7 +94,7 @@ fn assert_template_framing_does_not_allocate(ipfix: bool) {
             &template_record(256, &[(1, 8)]),
         )],
     );
-    ctx.process_packet_at(&definition, 1_700_000_000_000_000_000)
+    ctx.process(&definition, PacketMeta::at(1_700_000_000_000_000_000))
         .expect("template parsed");
 
     for count in [1, 30, 1000] {
@@ -118,7 +122,7 @@ fn aging_without_flows_or_due_templates_does_not_allocate() {
         ipfix_header(1),
         &[flowset(2, &template_record(256, &[(1, 8)]))],
     );
-    ctx.decode_packet_at(&definition, now, &mut |_, _| {})
+    ctx.decode(&definition, PacketMeta::at(now), &mut |_, _, _| {})
         .expect("template parsed");
     assert_eq!(ctx.age_at(now, |_| {}), 0);
 

@@ -67,12 +67,23 @@ static void on_flow(const NetflowAnalyzerFlowRecord *rec, void *user_data) {
 }
 
 /* Callback invoked once per decoded record on the decode-only path. */
-static void on_record(uint32_t observation_domain_id, const NetflowAnalyzerFlowRecord *rec,
-                      void *user_data) {
+static void on_record(const NetflowAnalyzerFlowRecord *rec, void *user_data) {
     Collector *c = (Collector *)user_data;
     c->count++;
-    c->domain = observation_domain_id;
+    c->domain = rec->observation_domain;
     c->last = *rec;
+}
+
+/* Single exporter, received now: the all-zero packet metadata. */
+static const NetflowAnalyzerPacketMeta received_now;
+
+/* Single exporter, received at an explicit Unix-nanosecond timestamp. */
+static NetflowAnalyzerPacketMeta received_at(uint64_t receipt_time_ns) {
+    NetflowAnalyzerPacketMeta meta;
+    memset(&meta, 0, sizeof meta);
+    meta.receipt_time_ns = receipt_time_ns;
+    meta.flags = NETFLOW_ANALYZER_META_RECEIPT_TIME;
+    return meta;
 }
 
 /* Callback invoked once per data record on the field-level decode path. */
@@ -183,7 +194,7 @@ static void fused_path(const uint8_t *packet, uint32_t len) {
         return;
     }
 
-    int records = netflow_analyzer_process_packet(ctx, packet, len);
+    int records = netflow_analyzer_process(ctx, packet, len, &received_now);
     printf("processed packet -> %d data record(s)\n", records);
     CHECK(records == 1);
 
@@ -217,7 +228,8 @@ static void replay_with_manual_aging(const uint8_t *packet, uint32_t len) {
     }
 
     const uint64_t receipt = EXPORT_TIME_NS + 2 * NS_PER_SECOND;
-    CHECK(netflow_analyzer_process_packet_at(ctx, packet, len, receipt) == 1);
+    const NetflowAnalyzerPacketMeta meta = received_at(receipt);
+    CHECK(netflow_analyzer_process(ctx, packet, len, &meta) == 1);
     CHECK(netflow_analyzer_age_at(ctx, receipt + 29 * NS_PER_SECOND) == 0);
     CHECK(flows.count == 0);
     CHECK(netflow_analyzer_age_at(ctx, receipt + 30 * NS_PER_SECOND) == 1);
@@ -236,22 +248,21 @@ static void decode_only(const uint8_t *packet, uint32_t len) {
         return;
     }
 
+    const NetflowAnalyzerPacketMeta meta = received_at(EXPORT_TIME_NS);
     Collector decoded = {0};
-    CHECK(netflow_analyzer_decode_packet_at(ctx, packet, len, EXPORT_TIME_NS, on_record,
-                                            &decoded) == 1);
+    CHECK(netflow_analyzer_decode(ctx, packet, len, &meta, on_record, &decoded) == 1);
     CHECK(decoded.count == 1);
     CHECK(decoded.domain == 42);
     check_sample_flow(&decoded.last);
 
     /* Fused ingestion needs a flow callback; aging has nothing to emit. */
-    CHECK(netflow_analyzer_process_packet(ctx, packet, len) == -1);
+    CHECK(netflow_analyzer_process(ctx, packet, len, &meta) == -1);
     CHECK(netflow_analyzer_age_at(ctx, UINT64_MAX) == 0);
     netflow_analyzer_flush(ctx);
 
-    static const uint8_t exporter[16] = {0};
     unsigned data_records = 0;
-    CHECK(netflow_analyzer_decode_fields_from_addr_at(ctx, exporter, packet, len, EXPORT_TIME_NS,
-                                                      on_data_record, &data_records) == 1);
+    CHECK(netflow_analyzer_decode_fields(ctx, packet, len, &meta, on_data_record,
+                                         &data_records) == 1);
     CHECK(data_records == 1);
 
     NetflowAnalyzerStats stats = netflow_analyzer_get_stats(ctx);
@@ -265,9 +276,10 @@ static void decode_only(const uint8_t *packet, uint32_t len) {
 static void null_and_empty_inputs(const uint8_t *packet, uint32_t len) {
     Collector unused = {0};
 
-    CHECK(netflow_analyzer_process_packet(NULL, packet, len) == -1);
-    CHECK(netflow_analyzer_process_packet_at(NULL, packet, len, EXPORT_TIME_NS) == -1);
-    CHECK(netflow_analyzer_decode_packet(NULL, packet, len, on_record, &unused) == -1);
+    CHECK(netflow_analyzer_process(NULL, packet, len, &received_now) == -1);
+    CHECK(netflow_analyzer_decode(NULL, packet, len, &received_now, on_record, &unused) == -1);
+    CHECK(netflow_analyzer_decode_fields(NULL, packet, len, &received_now, on_data_record,
+                                         &unused) == -1);
     CHECK(netflow_analyzer_age_at(NULL, 0) == -1);
     CHECK(netflow_analyzer_purge_exporter(NULL, 0) == -1);
     NetflowAnalyzerStats stats = netflow_analyzer_get_stats(NULL);
@@ -281,12 +293,14 @@ static void null_and_empty_inputs(const uint8_t *packet, uint32_t len) {
     if (ctx == NULL) {
         return;
     }
-    CHECK(netflow_analyzer_process_packet(ctx, NULL, len) == -1);
-    CHECK(netflow_analyzer_decode_packet(ctx, NULL, len, on_record, &unused) == -1);
-    CHECK(netflow_analyzer_decode_packet(ctx, packet, len, NULL, NULL) == -1);
+    CHECK(netflow_analyzer_process(ctx, NULL, len, &received_now) == -1);
+    CHECK(netflow_analyzer_process(ctx, packet, len, NULL) == -1);
+    CHECK(netflow_analyzer_decode(ctx, NULL, len, &received_now, on_record, &unused) == -1);
+    CHECK(netflow_analyzer_decode(ctx, packet, len, NULL, on_record, &unused) == -1);
+    CHECK(netflow_analyzer_decode(ctx, packet, len, &received_now, NULL, NULL) == -1);
     /* An empty datagram is malformed, not an argument error. */
-    CHECK(netflow_analyzer_process_packet(ctx, packet, 0) == -2);
-    CHECK(netflow_analyzer_decode_packet(ctx, packet, 0, on_record, &unused) == -2);
+    CHECK(netflow_analyzer_process(ctx, packet, 0, &received_now) == -2);
+    CHECK(netflow_analyzer_decode(ctx, packet, 0, &received_now, on_record, &unused) == -2);
     CHECK(unused.count == 0 && flows.count == 0);
     CHECK(netflow_analyzer_get_stats(ctx).pkts_parse_error == 2);
     netflow_analyzer_destroy(ctx);

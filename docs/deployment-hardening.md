@@ -117,7 +117,7 @@ network boundary is required**:
    - The reference listener accepts only loopback source IPs by default. Supply
      one or more `--allow-exporter <IP>` options for approved remote exporters;
      these replace the loopback defaults. It checks the source IP before
-     allocating an `ExporterKey` or invoking `process_packet_from`.
+     allocating an `ExporterKey` or invoking `process`.
    - Immediately discard datagrams from unknown peers without allocating state.
 
 ### 3.2 Ingress Rate Limiting

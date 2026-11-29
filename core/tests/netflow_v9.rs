@@ -13,12 +13,14 @@ use common::{flowset, packet, sample_v9_packet, template_record, v9_header, Buil
 use netflow_analyzer_core::records::FlowRecord;
 use netflow_analyzer_core::sampling::{SamplerSelector, SamplingRatio};
 use netflow_analyzer_core::scope::{Scope, SINGLE_EXPORTER};
-use netflow_analyzer_core::FlowContext;
+use netflow_analyzer_core::{FlowContext, PacketMeta};
 
 #[test]
 fn decodes_v9_data_record_into_cache() {
     let ctx = FlowContext::new();
-    let processed = ctx.process_packet(&sample_v9_packet()).expect("parse ok");
+    let processed = ctx
+        .process(&sample_v9_packet(), PacketMeta::now())
+        .expect("parse ok");
 
     assert_eq!(processed, 1, "one data record expected");
     assert_eq!(ctx.active_flows(), 1, "one flow cached");
@@ -34,7 +36,8 @@ fn decodes_v9_data_record_into_cache() {
 #[test]
 fn flush_emits_decoded_fields() {
     let ctx = FlowContext::new();
-    ctx.process_packet(&sample_v9_packet()).expect("parse ok");
+    ctx.process(&sample_v9_packet(), PacketMeta::now())
+        .expect("parse ok");
 
     let collected: Arc<Mutex<Vec<FlowRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = collected.clone();
@@ -66,8 +69,8 @@ fn repeated_records_accumulate_counters() {
     let packet = sample_v9_packet();
 
     // First packet installs the template + one record; second reuses both.
-    ctx.process_packet(&packet).expect("parse ok");
-    ctx.process_packet(&packet).expect("parse ok");
+    ctx.process(&packet, PacketMeta::now()).expect("parse ok");
+    ctx.process(&packet, PacketMeta::now()).expect("parse ok");
 
     assert_eq!(ctx.active_flows(), 1, "same 5-tuple stays a single flow");
 
@@ -97,7 +100,7 @@ fn data_without_template_is_skipped() {
         .put(0xDEAD_BEEF, 4);
 
     let ctx = FlowContext::new();
-    let processed = ctx.process_packet(&b.buf).expect("parse ok");
+    let processed = ctx.process(&b.buf, PacketMeta::now()).expect("parse ok");
     assert_eq!(processed, 0);
     assert_eq!(ctx.active_flows(), 0);
 }
@@ -120,7 +123,7 @@ fn malformed_options_template_is_handled_gracefully() {
         .put(0x1234, 4);
 
     let ctx = FlowContext::new();
-    let processed = ctx.process_packet(&b.buf).expect("parse ok");
+    let processed = ctx.process(&b.buf, PacketMeta::now()).expect("parse ok");
     assert_eq!(processed, 0);
     assert_eq!(ctx.stats().templates_received, 0);
     assert_eq!(ctx.stats().options_templates_received, 0);
@@ -158,7 +161,7 @@ fn options_template_and_data_are_decoded_but_not_flows() {
         .put(1000, 4); // samplingInterval value
 
     let ctx = FlowContext::new();
-    let processed = ctx.process_packet(&b.buf).expect("parse ok");
+    let processed = ctx.process(&b.buf, PacketMeta::now()).expect("parse ok");
 
     // Options records are not flows: nothing is returned or cached as a flow.
     assert_eq!(processed, 0);
@@ -213,12 +216,16 @@ fn domain_wide_sampling_scales_flow_counters() {
         .put(12, 2)
         .put(0x0000_0001, 4) // scope value
         .put(1000, 4); // samplingInterval
-    assert_eq!(ctx.process_packet(&opts.buf).expect("parse ok"), 0);
+    assert_eq!(
+        ctx.process(&opts.buf, PacketMeta::now()).expect("parse ok"),
+        0
+    );
 
     // 2) A normal data record (1500 bytes / 10 packets, domain 42, no selector)
     //    is scaled by the learned 1000x ratio before it is cached.
     assert_eq!(
-        ctx.process_packet(&sample_v9_packet()).expect("parse ok"),
+        ctx.process(&sample_v9_packet(), PacketMeta::now())
+            .expect("parse ok"),
         1
     );
 
@@ -280,7 +287,7 @@ fn per_sampler_ratio_scales_by_the_flows_own_selector() {
         .put(7, 1); // flowSamplerId = 7
 
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet(&b.buf).expect("parse ok"), 1);
+    assert_eq!(ctx.process(&b.buf, PacketMeta::now()).expect("parse ok"), 1);
     assert_eq!(
         ctx.sampler_ratio(
             SINGLE_EXPORTER,
@@ -344,7 +351,7 @@ fn count_based_options_sampling_scales_flow_counters() {
     b.put(300, 2).put(12, 2).put(50, 4).put(2, 4);
 
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet(&b.buf).expect("parse ok"), 1);
+    assert_eq!(ctx.process(&b.buf, PacketMeta::now()).expect("parse ok"), 1);
     assert_eq!(
         ctx.sampler_ratio(
             SINGLE_EXPORTER,
@@ -409,7 +416,7 @@ fn conflicting_domain_sampling_leaves_the_flow_unscaled() {
     b.put(300, 2).put(12, 2).put(50, 4).put(2, 4);
 
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet(&b.buf).expect("parse ok"), 1);
+    assert_eq!(ctx.process(&b.buf, PacketMeta::now()).expect("parse ok"), 1);
     // The conflicting advertisements poisoned the domain bucket.
     assert_eq!(
         ctx.sampler_ratio(
@@ -472,7 +479,7 @@ fn flow_with_an_unadvertised_sampler_is_not_scaled() {
     b.put(300, 2).put(13, 2).put(50, 4).put(2, 4).put(9, 1);
 
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet(&b.buf).expect("parse ok"), 1);
+    assert_eq!(ctx.process(&b.buf, PacketMeta::now()).expect("parse ok"), 1);
     assert_eq!(
         ctx.sampler_ratio(
             SINGLE_EXPORTER,
@@ -506,7 +513,7 @@ fn unknown_reserved_set_id_is_skipped() {
         .put(0xDEAD_BEEF, 4);
 
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet(&b.buf).expect("parse ok"), 0);
+    assert_eq!(ctx.process(&b.buf, PacketMeta::now()).expect("parse ok"), 0);
 }
 
 #[test]
@@ -528,7 +535,7 @@ fn ipfix_template_set_ids_are_ignored() {
             flowset(260, &[0, 0, 0, 7, 0, 0, 0x03, 0xE8]),
         ],
     );
-    assert_eq!(ctx.process_packet(&pkt), Ok(0));
+    assert_eq!(ctx.process(&pkt, PacketMeta::now()), Ok(0));
     assert_eq!(ctx.active_templates(), 0);
 
     let pkt = packet(
@@ -539,7 +546,7 @@ fn ipfix_template_set_ids_are_ignored() {
             flowset(256, &1500u64.to_be_bytes()),
         ],
     );
-    assert_eq!(ctx.process_packet(&pkt), Ok(1));
+    assert_eq!(ctx.process(&pkt, PacketMeta::now()), Ok(1));
 
     let stats = ctx.stats();
     assert_eq!(ctx.active_templates(), 1);
@@ -566,7 +573,9 @@ fn truncated_flowset_stops_gracefully() {
         .put(0x0102, 2);
 
     let ctx = FlowContext::new();
-    let processed = ctx.process_packet(&b.buf).expect("header parse ok");
+    let processed = ctx
+        .process(&b.buf, PacketMeta::now())
+        .expect("header parse ok");
     assert_eq!(processed, 0);
     assert_eq!(ctx.stats().templates_received, 0);
     // Header was valid, so it counts as parsed, but the body was malformed.
@@ -611,7 +620,9 @@ fn partial_decode_keeps_records_before_a_malformed_set() {
     b.put(256, 2).put(40, 2);
 
     let ctx = FlowContext::new();
-    let processed = ctx.process_packet(&b.buf).expect("header parse ok");
+    let processed = ctx
+        .process(&b.buf, PacketMeta::now())
+        .expect("header parse ok");
     assert_eq!(processed, 1, "the record before the bad set is kept");
     assert_eq!(ctx.active_flows(), 1);
     assert_eq!(ctx.stats().malformed_packets, 1);
@@ -649,7 +660,7 @@ fn resent_template_replaces_the_previous_definition() {
         .put(0xC0A8_0001, 4)
         .put(0x0808_0808, 4)
         .put(6, 1);
-    assert_eq!(ctx.process_packet(&first.buf), Ok(1));
+    assert_eq!(ctx.process(&first.buf, PacketMeta::now()), Ok(1));
 
     // Redefinition: template 256 = SRC, SRC_PORT (6-byte record). If the old
     // 9-byte definition were still used, the 6-byte data record would not decode.
@@ -677,7 +688,7 @@ fn resent_template_replaces_the_previous_definition() {
         .put(1234, 2);
 
     assert_eq!(
-        ctx.process_packet(&second.buf),
+        ctx.process(&second.buf, PacketMeta::now()),
         Ok(1),
         "the new 6-byte template layout is used after redefinition"
     );
@@ -713,7 +724,7 @@ fn rejected_template_set_stops_decoding_and_keeps_old_template() {
         .put(256, 2)
         .put(8, 2) // length = 4 + 4
         .put(0xC0A8_0001, 4);
-    assert_eq!(ctx.process_packet(&first.buf), Ok(1));
+    assert_eq!(ctx.process(&first.buf, PacketMeta::now()), Ok(1));
     assert_eq!(ctx.active_flows(), 1);
 
     // Packet 2: a template set validly redefining 256 as an 8-byte layout, then
@@ -747,7 +758,7 @@ fn rejected_template_set_stops_decoding_and_keeps_old_template() {
         .put(0xC0A8_0002, 4)
         .put(0x0808_0808, 4);
     assert_eq!(
-        ctx.process_packet(&second.buf),
+        ctx.process(&second.buf, PacketMeta::now()),
         Ok(0),
         "decoding stops at the rejected template set; the stale 4-byte template \
          must not split the following 8-byte record into two"
@@ -770,7 +781,7 @@ fn rejected_template_set_stops_decoding_and_keeps_old_template() {
         .put(3, 4)
         .put(42, 4);
     third.put(256, 2).put(8, 2).put(0xC0A8_0003, 4);
-    assert_eq!(ctx.process_packet(&third.buf), Ok(1));
+    assert_eq!(ctx.process(&third.buf, PacketMeta::now()), Ok(1));
     assert_eq!(ctx.active_flows(), 2);
 }
 
@@ -783,7 +794,7 @@ fn trailing_truncated_flowset_header_is_counted_malformed() {
     packet.extend_from_slice(&[0x00, 0x01]);
 
     let ctx = FlowContext::new();
-    assert_eq!(ctx.process_packet(&packet), Ok(1));
+    assert_eq!(ctx.process(&packet, PacketMeta::now()), Ok(1));
     assert_eq!(ctx.stats().pkts_parsed, 1);
     assert_eq!(ctx.stats().malformed_packets, 1);
 }
@@ -861,8 +872,10 @@ fn metadata_fields_survive_aggregation_and_flush() {
 
     let ctx = FlowContext::new();
     // First packet carries DSCP, second omits it: the merge must retain DSCP.
-    ctx.process_packet(&metadata_v9_packet(true)).expect("ok");
-    ctx.process_packet(&metadata_v9_packet(false)).expect("ok");
+    ctx.process(&metadata_v9_packet(true), PacketMeta::now())
+        .expect("ok");
+    ctx.process(&metadata_v9_packet(false), PacketMeta::now())
+        .expect("ok");
     assert_eq!(ctx.active_flows(), 1, "same 5-tuple stays one flow");
 
     let collected: Arc<Mutex<Vec<FlowRecord>>> = Arc::new(Mutex::new(Vec::new()));
@@ -901,7 +914,7 @@ fn metadata_fields_survive_aggregation_and_flush() {
 }
 
 #[test]
-fn variable_length_records_via_process_packet() {
+fn variable_length_records_via_process() {
     // v9 template with a single variable-length IPv6 source field, two records.
     let mut b = Builder::new();
     b.put(9, 2)
@@ -929,7 +942,7 @@ fn variable_length_records_via_process_packet() {
     b.buf.extend_from_slice(&addr_b);
 
     let ctx = FlowContext::new();
-    let processed = ctx.process_packet(&b.buf).expect("parse ok");
+    let processed = ctx.process(&b.buf, PacketMeta::now()).expect("parse ok");
     assert_eq!(processed, 2);
     assert_eq!(ctx.active_flows(), 2);
 }

@@ -37,7 +37,12 @@
  * [`netflow_analyzer_abi_version`] at runtime to detect a header/library
  * mismatch before using the API.
  */
-#define NETFLOW_ANALYZER_ABI_VERSION 5
+#define NETFLOW_ANALYZER_ABI_VERSION 6
+
+/**
+ * `receipt_time_ns` holds the receipt timestamp.
+ */
+#define NETFLOW_ANALYZER_META_RECEIPT_TIME (1 << 0)
 
 /**
  * The field's element is enterprise specific (`enterprise_number` is valid).
@@ -212,8 +217,9 @@ typedef struct {
     /**
      * Nonzero selects manual aging: no background wall-clock aging thread is
      * started, and the host drives aging and template expiry with
-     * [`netflow_analyzer_age_at`]. Use it with the `*_at` entry points, for
-     * example for capture replay. Zero keeps the background thread.
+     * [`netflow_analyzer_age_at`]. Use it with packets carrying
+     * `NETFLOW_ANALYZER_META_RECEIPT_TIME`, for example for capture replay.
+     * Zero keeps the background thread.
      */
     uint64_t manual_aging;
     /**
@@ -486,14 +492,61 @@ typedef struct {
 } NetflowAnalyzerStats;
 
 /**
- * C-compatible callback invoked once per decoded data record on the decode-only
- * path (`netflow_analyzer_decode_packet*`), before any aggregation. The
- * `observation_domain_id` scopes the record (NetFlow v5 reports `0`); it is
- * redundant with `record->observation_domain` and kept only for source
- * compatibility until the next signature-breaking ABI change.
+ * Per-packet inputs of `netflow_analyzer_process`, `netflow_analyzer_decode`,
+ * and `netflow_analyzer_decode_fields`, mirroring the Rust `PacketMeta`.
+ * Added in ABI version 6.
+ *
+ * Zero-initialize the whole struct, then set what applies: an all-zero value
+ * is the reserved single-exporter key, received now.
+ */
+typedef struct {
+    /**
+     * 128-bit exporter key in big-endian (network) order, so a raw IPv6 (or
+     * IPv4-mapped) exporter address can be copied in as is. See
+     * `docs/exporter-identity.md` for the exporter-key contract.
+     *
+     * A 64-bit key `k` is the same key with the first 8 bytes zero and `k`
+     * stored **big-endian** in the last 8 bytes. Do not `memcpy` a native
+     * `uint64_t` there: on a little-endian host that stores a byte-swapped,
+     * different key, and nothing reports the mistake. Store it byte by byte:
+     *
+     * ```c
+     * for (int i = 0; i < 8; i++)
+     *     meta.exporter_key[15 - i] = (uint8_t)(k >> (8 * i));
+     * ```
+     *
+     * Emitted records carry the key as native integers: `exporter_key_hi`
+     * holds bytes 0-7 and `exporter_key` bytes 8-15, each read big-endian.
+     * Passing a key from a record back in therefore takes the same
+     * big-endian store for both halves.
+     */
+    uint8_t exporter_key[16];
+    /**
+     * Unix-nanosecond receipt timestamp, used only with
+     * `NETFLOW_ANALYZER_META_RECEIPT_TIME`. Capture readers should pass the
+     * packet's capture timestamp.
+     */
+    uint64_t receipt_time_ns;
+    /**
+     * `NETFLOW_ANALYZER_META_*` flags. Without
+     * `NETFLOW_ANALYZER_META_RECEIPT_TIME`, the packet is received now (wall
+     * clock read at decode time).
+     */
+    uint32_t flags;
+    /**
+     * Reserved for a future field. The caller must zero it; ignored today.
+     */
+    uint32_t reserved_u32;
+} NetflowAnalyzerPacketMeta;
+
+/**
+ * C-compatible callback invoked once per decoded flow record by
+ * `netflow_analyzer_decode`, before any aggregation. The record carries its
+ * exporter key and protocol-tagged scope. Since ABI version 6 it has the
+ * same signature as [`NetflowAnalyzerFlowCallback`].
  *
  * Unlike [`NetflowAnalyzerFlowCallback`], this callback is **not** registered
- * on the context: it is passed to a single `netflow_analyzer_decode_packet*`
+ * on the context: it is passed to a single `netflow_analyzer_decode`
  * call and used only during that call. Contract:
  *
  * - Non-null: the callback pointer passed to the decode function must be a
@@ -502,7 +555,7 @@ typedef struct {
  *   valid for the duration of the call; `user_data` is whatever was passed to
  *   that decode call and may be null.
  * - Thread: it always runs **synchronously on the thread that called
- *   `netflow_analyzer_decode_packet*`** — never the aging thread.
+ *   `netflow_analyzer_decode`** — never the aging thread.
  * - `record` lifetime: the pointer is borrowed and valid only for the duration
  *   of the call. Copy out any fields you need to retain; never store it.
  * - `user_data` lifetime: the decode call only needs it to stay valid until
@@ -510,14 +563,13 @@ typedef struct {
  * - Reentrancy and duration: the engine holds no internal cache lock while
  *   invoking the callback, so calling back into the engine does not deadlock.
  *   Do **not** purge the exporter being decoded from within this callback: the
- *   enclosing `netflow_analyzer_decode_packet*` call keeps walking later Sets
+ *   enclosing `netflow_analyzer_decode` call keeps walking later Sets
  *   afterward and can repopulate that key's template/clock state, defeating the
  *   purge — defer a same-key purge until the decode call returns. It must
  *   **not** call `netflow_analyzer_destroy`, and it should return promptly and
  *   must not block.
  */
-typedef void (*NetflowAnalyzerRecordCallback)(uint32_t observation_domain_id,
-                                              const NetflowAnalyzerFlowRecord *record,
+typedef void (*NetflowAnalyzerRecordCallback)(const NetflowAnalyzerFlowRecord *record,
                                               void *user_data);
 
 /**
@@ -627,11 +679,11 @@ typedef struct {
 
 /**
  * C-compatible callback invoked once per data record by
- * `netflow_analyzer_decode_fields_from_addr_at`. It follows the same contract
+ * `netflow_analyzer_decode_fields`. It follows the same contract
  * as [`NetflowAnalyzerRecordCallback`]:
  *
  * - Thread: it runs synchronously on the thread that called
- *   `netflow_analyzer_decode_fields_from_addr_at`, never the aging thread.
+ *   `netflow_analyzer_decode_fields`, never the aging thread.
  * - Lifetime: `record`, its `fields` array, and every `value`, `name`, and
  *   `units` pointer are borrowed for the duration of the call only. Copy out
  *   anything you need to retain; never store the pointers.
@@ -670,16 +722,16 @@ uint32_t netflow_analyzer_abi_version(void);
  * the aging thread can deliver flows at any time until then.
  *
  * A **null `callback`** creates a decode-only context: no aging thread is
- * started, the `netflow_analyzer_process_packet*` entry points return `-1`,
- * `netflow_analyzer_flush` is a no-op, and only the
- * `netflow_analyzer_decode_packet*` entry points (plus stats and purge) are
- * usable. The flow-cache settings in `config` are then ignored.
+ * started, `netflow_analyzer_process` returns `-1`,
+ * `netflow_analyzer_flush` is a no-op, and only `netflow_analyzer_decode` and
+ * `netflow_analyzer_decode_fields` (plus stats and purge) are usable. The
+ * flow-cache settings in `config` are then ignored.
  *
  * With a callback and a nonzero `config->manual_aging`, no aging thread is
  * started either: flows are emitted only by `netflow_analyzer_age_at`,
  * `netflow_analyzer_flush`, and purge. This is the mode for capture replay
- * through the `*_at` entry points, whose timestamps the wall-clock thread
- * would otherwise age against.
+ * with `NETFLOW_ANALYZER_META_RECEIPT_TIME` timestamps, which the wall-clock
+ * thread would otherwise age against.
  *
  * Returns null on failure to spawn the background aging thread.
  *
@@ -700,123 +752,53 @@ NetflowAnalyzerContext *netflow_analyzer_create(const NetflowAnalyzerConfig *con
 NetflowAnalyzerStats netflow_analyzer_get_stats(const NetflowAnalyzerContext *ctx);
 
 /**
- * Core processing entry point called by C worker threads when a datagram
- * arrives. Returns the number of data records decoded, or a negative error
- * code (`-1` invalid arguments, including a `length` above `INT32_MAX`, `-2`
- * malformed packet, `-3` clock rejection, `-4` internal error / caught panic).
+ * Fused decode + aggregate: decodes one datagram and folds its flow records
+ * into the cache, updating template, clock, and sampling state for
+ * `meta->exporter_key`. Requires a context created with a flow callback.
+ * Added in ABI version 6.
+ *
+ * Returns the number of flow records decoded, or a negative error code (`-1`
+ * invalid arguments, including a decode-only context or a `length` above
+ * `INT32_MAX`, `-2` malformed packet, `-3` clock rejection, `-4` internal
+ * error / caught panic). A record the flow cache rejects at its `max_flows`
+ * cap is still counted: it is not cached and increments `flows_dropped`
+ * instead.
  *
  * # Safety
- * `ctx` must be a valid context pointer and `packet_bytes` must point to at
- * least `length` readable bytes that are not modified until the call returns.
+ * `ctx` must be null or a valid context pointer; `packet_bytes` must be null
+ * or point to `length` readable bytes that are not modified until the call
+ * returns; `meta` must be null or point to a valid
+ * [`NetflowAnalyzerPacketMeta`].
  */
-int32_t netflow_analyzer_process_packet(const NetflowAnalyzerContext *ctx,
-                                        const uint8_t *packet_bytes,
-                                        uint32_t length);
+int32_t netflow_analyzer_process(const NetflowAnalyzerContext *ctx,
+                                 const uint8_t *packet_bytes,
+                                 uint32_t length,
+                                 const NetflowAnalyzerPacketMeta *meta);
 
 /**
- * Processing entry point with an explicit Unix-nanosecond receipt timestamp.
- * This is the preferred entry point for offline packet-capture readers.
+ * Decode-only counterpart of [`netflow_analyzer_process`]: parses a datagram
+ * and invokes `callback` once per decoded flow record, **without**
+ * aggregating into the flow cache, so a host can run the parser as an
+ * independent stage feeding its own aggregator. Template, clock, and sampling
+ * state is still retained per exporter (it is required to decode later
+ * packets), so any context can be used. Byte and packet counters are scaled
+ * by the sampling ratio. Options data records are counted but not emitted.
+ * Added in ABI version 6.
+ *
+ * Returns the number of flow records decoded, or a negative error code (`-1`
+ * invalid arguments, including a `length` above `INT32_MAX`, `-2` malformed
+ * packet, `-3` clock rejection, `-4` internal error / caught panic).
  *
  * # Safety
- * The pointer requirements are identical to [`netflow_analyzer_process_packet`].
+ * As [`netflow_analyzer_process`], and `packet_bytes` must not be modified
+ * from `callback` either. `user_data` is passed through unchanged.
  */
-int32_t netflow_analyzer_process_packet_at(const NetflowAnalyzerContext *ctx,
-                                           const uint8_t *packet_bytes,
-                                           uint32_t length,
-                                           uint64_t receipt_time_ns);
-
-/**
- * Like [`netflow_analyzer_process_packet`], but scopes all template, clock, and
- * flow state to the caller-supplied `exporter_key` and stamps it onto emitted
- * records, so one context can serve many exporters without their state
- * colliding. See `docs/exporter-identity.md` for the exporter-key contract.
- *
- * # Safety
- * The pointer requirements are identical to [`netflow_analyzer_process_packet`].
- */
-int32_t netflow_analyzer_process_packet_from(const NetflowAnalyzerContext *ctx,
-                                             uint64_t exporter_key,
-                                             const uint8_t *packet_bytes,
-                                             uint32_t length);
-
-/**
- * Like [`netflow_analyzer_process_packet_from`], with an explicit
- * Unix-nanosecond receipt timestamp.
- *
- * # Safety
- * The pointer requirements are identical to [`netflow_analyzer_process_packet`].
- */
-int32_t netflow_analyzer_process_packet_from_at(const NetflowAnalyzerContext *ctx,
-                                                uint64_t exporter_key,
-                                                const uint8_t *packet_bytes,
-                                                uint32_t length,
-                                                uint64_t receipt_time_ns);
-
-/**
- * Decode-only entry point: parses a datagram and invokes `callback` once per
- * decoded data record, **without** aggregating into the flow cache. Template
- * state is still updated (it is required to decode). Returns the number of data
- * records decoded, or a negative error code (`-1` invalid arguments, including
- * a `length` above `INT32_MAX`, `-2` malformed packet, `-3` clock rejection,
- * `-4` internal error / caught panic).
- *
- * This lets a host run the parser as an independent stage and feed its own
- * aggregator, mirroring the local `netflow-parser` node.
- *
- * # Safety
- * `ctx` must be a valid context pointer and `packet_bytes` must point to at
- * least `length` readable bytes that are not modified until the call returns,
- * including from `callback`. `user_data` is passed through unchanged.
- */
-int32_t netflow_analyzer_decode_packet(const NetflowAnalyzerContext *ctx,
-                                       const uint8_t *packet_bytes,
-                                       uint32_t length,
-                                       NetflowAnalyzerRecordCallback callback,
-                                       void *user_data);
-
-/**
- * Decode-only entry point with an explicit Unix-nanosecond receipt timestamp.
- * Preferred for offline packet-capture readers.
- *
- * # Safety
- * The pointer requirements are identical to [`netflow_analyzer_decode_packet`].
- */
-int32_t netflow_analyzer_decode_packet_at(const NetflowAnalyzerContext *ctx,
-                                          const uint8_t *packet_bytes,
-                                          uint32_t length,
-                                          uint64_t receipt_time_ns,
-                                          NetflowAnalyzerRecordCallback callback,
-                                          void *user_data);
-
-/**
- * Like [`netflow_analyzer_decode_packet`], but scopes decoding to the
- * caller-supplied `exporter_key`, which is stamped onto each emitted record.
- * See `docs/exporter-identity.md` for the exporter-key contract.
- *
- * # Safety
- * The pointer requirements are identical to [`netflow_analyzer_decode_packet`].
- */
-int32_t netflow_analyzer_decode_packet_from(const NetflowAnalyzerContext *ctx,
-                                            uint64_t exporter_key,
-                                            const uint8_t *packet_bytes,
-                                            uint32_t length,
-                                            NetflowAnalyzerRecordCallback callback,
-                                            void *user_data);
-
-/**
- * Like [`netflow_analyzer_decode_packet_from`], with an explicit
- * Unix-nanosecond receipt timestamp.
- *
- * # Safety
- * The pointer requirements are identical to [`netflow_analyzer_decode_packet`].
- */
-int32_t netflow_analyzer_decode_packet_from_at(const NetflowAnalyzerContext *ctx,
-                                               uint64_t exporter_key,
-                                               const uint8_t *packet_bytes,
-                                               uint32_t length,
-                                               uint64_t receipt_time_ns,
-                                               NetflowAnalyzerRecordCallback callback,
-                                               void *user_data);
+int32_t netflow_analyzer_decode(const NetflowAnalyzerContext *ctx,
+                                const uint8_t *packet_bytes,
+                                uint32_t length,
+                                const NetflowAnalyzerPacketMeta *meta,
+                                NetflowAnalyzerRecordCallback callback,
+                                void *user_data);
 
 /**
  * Forces every cached flow to be emitted through the callback immediately.
@@ -835,12 +817,12 @@ void netflow_analyzer_flush(const NetflowAnalyzerContext *ctx);
  * `-4` on an internal error.
  *
  * This is the deterministic counterpart of the background aging thread for
- * hosts that feed packets through the `*_at` entry points with their own
+ * hosts that feed packets with their own `NETFLOW_ANALYZER_META_RECEIPT_TIME`
  * timestamps (for example a capture replay). Use one time domain per context:
- * either the wall-clock entry points with background aging, or the `*_at`
- * entry points with this function on a context created with
- * `manual_aging` set. Mixing them ages state against unrelated clocks. Time
- * moving backwards never ages state early.
+ * either packets received now with background aging, or timestamped packets
+ * with this function on a context created with `manual_aging` set. Mixing
+ * them ages state against unrelated clocks. Time moving backwards never ages
+ * state early.
  *
  * # Safety
  * `ctx` must be null or a valid context pointer.
@@ -861,13 +843,12 @@ int32_t netflow_analyzer_age_at(const NetflowAnalyzerContext *ctx, uint64_t now_
  *
  * Purge is **not** atomic against other use of the same key: the caller must
  * ensure that, while the purge runs, no other call ingests or decodes packets
- * for `exporter_key`. That covers every `netflow_analyzer_process_packet*` and
- * `netflow_analyzer_decode_packet*` entry point (the decode variants still
- * update template and clock state), including the key-`0` functions that map
- * to the reserved single-exporter key; otherwise state added mid-purge can be
- * orphaned. Callbacks run with no cache lock held, so calling this from inside
- * the flow callback does not deadlock; note it re-enters that callback once
- * per drained flow.
+ * for `exporter_key`. That covers `netflow_analyzer_process`,
+ * `netflow_analyzer_decode`, and `netflow_analyzer_decode_fields` (the decode
+ * functions still update template and clock state); otherwise state added
+ * mid-purge can be orphaned. Callbacks run with no cache lock held, so calling
+ * this from inside the flow callback does not deadlock; note it re-enters that
+ * callback once per drained flow.
  *
  * # Safety
  * `ctx` must be null or a valid context pointer.
@@ -875,8 +856,8 @@ int32_t netflow_analyzer_age_at(const NetflowAnalyzerContext *ctx, uint64_t now_
 int32_t netflow_analyzer_purge_exporter(const NetflowAnalyzerContext *ctx, uint64_t exporter_key);
 
 /**
- * Like [`netflow_analyzer_purge_exporter`], for a 16-byte exporter key as
- * accepted by the `_from_addr` entry points.
+ * Like [`netflow_analyzer_purge_exporter`], for a 16-byte big-endian exporter
+ * key as carried by [`NetflowAnalyzerPacketMeta`].
  *
  * # Safety
  * `ctx` must be null or a valid context pointer; `exporter_key` must be null
@@ -884,39 +865,6 @@ int32_t netflow_analyzer_purge_exporter(const NetflowAnalyzerContext *ctx, uint6
  */
 int32_t netflow_analyzer_purge_exporter_addr(const NetflowAnalyzerContext *ctx,
                                              const uint8_t *exporter_key);
-
-/**
- * Like [`netflow_analyzer_process_packet_from_at`], but takes a 16-byte
- * big-endian exporter key, so a raw IPv6 (or IPv4-mapped) exporter address can
- * be used without hashing. A 16-byte key whose first 8 bytes are zero is the
- * same key as the equal 64-bit key. Emitted records carry it split across
- * `exporter_key_hi` (first 8 bytes) and `exporter_key` (last 8 bytes).
- *
- * # Safety
- * As [`netflow_analyzer_process_packet`]; `exporter_key` must point to 16
- * readable bytes.
- */
-int32_t netflow_analyzer_process_packet_from_addr_at(const NetflowAnalyzerContext *ctx,
-                                                     const uint8_t *exporter_key,
-                                                     const uint8_t *packet_bytes,
-                                                     uint32_t length,
-                                                     uint64_t receipt_time_ns);
-
-/**
- * Like [`netflow_analyzer_decode_packet_from_at`], but takes a 16-byte
- * big-endian exporter key; see [`netflow_analyzer_process_packet_from_addr_at`].
- *
- * # Safety
- * As [`netflow_analyzer_decode_packet`]; `exporter_key` must point to 16
- * readable bytes.
- */
-int32_t netflow_analyzer_decode_packet_from_addr_at(const NetflowAnalyzerContext *ctx,
-                                                    const uint8_t *exporter_key,
-                                                    const uint8_t *packet_bytes,
-                                                    uint32_t length,
-                                                    uint64_t receipt_time_ns,
-                                                    NetflowAnalyzerRecordCallback callback,
-                                                    void *user_data);
 
 /**
  * Field-level decode-only entry point: delivers every NetFlow v9 and IPFIX
@@ -929,7 +877,7 @@ int32_t netflow_analyzer_decode_packet_from_addr_at(const NetflowAnalyzerContext
  * records, NetFlow v5 included, count in `data_records_processed` and options
  * records in `options_records_processed`, so the return value matches neither
  * counter, and decoding a packet through several entry points counts its
- * records again. Added in ABI version 5.
+ * records again. Added in ABI version 6.
  *
  * Returns the number of records delivered to `callback`, options records
  * included (so `0` for a NetFlow v5 packet), `-1` on a null argument or a
@@ -937,18 +885,14 @@ int32_t netflow_analyzer_decode_packet_from_addr_at(const NetflowAnalyzerContext
  * check drops the packet, and `-4` on an internal error.
  *
  * # Safety
- * `ctx` must be null or a valid context pointer; `exporter_key` must be null
- * or point to 16 readable bytes; `packet_bytes` must be null or point to
- * `length` readable bytes that are not modified until the call returns,
- * including from `callback`.
+ * As [`netflow_analyzer_decode`].
  */
-int32_t netflow_analyzer_decode_fields_from_addr_at(const NetflowAnalyzerContext *ctx,
-                                                    const uint8_t *exporter_key,
-                                                    const uint8_t *packet_bytes,
-                                                    uint32_t length,
-                                                    uint64_t receipt_time_ns,
-                                                    NetflowAnalyzerDataRecordCallback callback,
-                                                    void *user_data);
+int32_t netflow_analyzer_decode_fields(const NetflowAnalyzerContext *ctx,
+                                       const uint8_t *packet_bytes,
+                                       uint32_t length,
+                                       const NetflowAnalyzerPacketMeta *meta,
+                                       NetflowAnalyzerDataRecordCallback callback,
+                                       void *user_data);
 
 /**
  * Destructor exposed to C. Stops the aging thread and releases all memory.

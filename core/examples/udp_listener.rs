@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use netflow_analyzer_core::records::FlowRecord;
 use netflow_analyzer_core::scope::{ExporterKey, Scope};
-use netflow_analyzer_core::FlowContext;
+use netflow_analyzer_core::{FlowContext, PacketMeta};
 
 const DEFAULT_ADDRESS: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 2055;
@@ -499,7 +499,10 @@ impl PeerTable {
                 if key != old_key && admission == Admission::Quiet {
                     replay.sort_by_key(|(observed_at, _, _)| *observed_at);
                     for (_, candidate_header, candidate_packet) in replay {
-                        if ctx.process_packet_from(key, &candidate_packet).is_ok() {
+                        if ctx
+                            .process(&candidate_packet, PacketMeta::now().exporter(key))
+                            .is_ok()
+                        {
                             state
                                 .scopes
                                 .insert(candidate_header.scope, candidate_header);
@@ -843,7 +846,7 @@ fn run(opts: Options) -> std::io::Result<()> {
                         printer,
                     )? {
                         Admission::Accept(key) | Admission::Restarted(key) => {
-                            match ctx.process_packet_from(key, &buf[..len]) {
+                            match ctx.process(&buf[..len], PacketMeta::now().exporter(key)) {
                                 Ok(records) => {
                                     peers.record(peer, header, Instant::now());
                                     if opts.verbose {
@@ -1036,7 +1039,7 @@ mod tests {
                 peers.packet_key(a, header, now, &ctx, print_flow).unwrap(),
                 Admission::Accept(key)
             );
-            ctx.process_packet_from(key, &template_packet(header))
+            ctx.process(&template_packet(header), PacketMeta::now().exporter(key))
                 .unwrap();
             peers.record(a, header, now);
         }
@@ -1066,7 +1069,7 @@ mod tests {
                 .unwrap(),
             Admission::Accept(1)
         );
-        ctx.process_packet_from(1, &template_packet(before))
+        ctx.process(&template_packet(before), PacketMeta::now().exporter(1))
             .unwrap();
         peers.record(peer, before, now);
         assert_eq!(ctx.active_templates(), 1);
@@ -1139,7 +1142,7 @@ mod tests {
                 .unwrap(),
             Admission::Accept(1)
         );
-        ctx.process_packet_from(1, &template_packet(before))
+        ctx.process(&template_packet(before), PacketMeta::now().exporter(1))
             .unwrap();
         peers.record(peer, before, now);
         assert_eq!(
@@ -1607,7 +1610,7 @@ mod tests {
                     .unwrap(),
                 Admission::Accept(key)
             );
-            ctx.process_packet_from(key, &template_packet(header))
+            ctx.process(&template_packet(header), PacketMeta::now().exporter(key))
                 .unwrap();
             peers.record(peer, header, now);
         }
@@ -1673,7 +1676,7 @@ mod tests {
                 .unwrap(),
             Admission::Accept(1)
         );
-        ctx.process_packet_from(1, &template_packet(header))
+        ctx.process(&template_packet(header), PacketMeta::now().exporter(1))
             .unwrap();
         peers.record(peer, header, now);
         assert_eq!(ctx.active_templates(), 1);

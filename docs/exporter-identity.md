@@ -145,7 +145,7 @@ domain/engine it came from.
   records against stale state. Keeping the same key is safe **only** when the
   transport session never actually ended (a continuously connected peer).
   Crucially, once a key has been **emitted as identity** — handed to a
-  `decode_packet_from*` sink or stored on emitted flows — an in-engine purge
+  decode sink or stored on emitted flows — an in-engine purge
   cannot retract it from downstream consumers. Purge reclaims *local* cache
   capacity; it does **not** make a key safe to re-emit. An external aggregator
   keyed on `(exporter_key, Scope, flowId/tuple)` would silently merge the old and
@@ -153,8 +153,8 @@ domain/engine it came from.
   **globally non-reusable** for the life of any downstream consumer, unless the
   emitted identity also carries a **generation** and there is an agreed
   downstream reset contract keyed on it.
-- Key `0` is reserved as the **"single implicit exporter"** value used by the
-  backward-compatible convenience entry points (see below). Callers that handle
+- Key `0` is reserved as the **"single implicit exporter"** value used when
+  the packet metadata names no exporter (see below). Callers that handle
   more than one exporter must supply real keys and must not send unrelated
   exporters under key `0`.
 
@@ -195,42 +195,35 @@ finalizing the record layout now is the right time to absorb this change once.
 
 *Status: implemented. Emitted records carry the exporter key
 (`exporter_key`/`exporter_key_hi` in the C record) and the tagged scope
-(`scope_protocol` plus domain or engine fields); the `decode_packet_from*` and
-`decode_packet_scoped*` sinks receive `(ExporterKey, Scope, &FlowFields)`.
+(`scope_protocol` plus domain or engine fields); the `decode` sink receives
+`(ExporterKey, Scope, &FlowFields)`.
 `NetflowAnalyzerFlowRecord` is `#[non_exhaustive]`.*
 
 ### API shape
 
-The **ingest entry points** are added additively, by introducing new symbols
-rather than changing the signatures of any existing ones. This keeps the entry
-points backward compatible for both Rust source and the published C ABI. (The
-emitted-record layout change described above is the separate, ABI-affecting part
-of this work and is not covered by this compatibility statement.)
+Every ingest entry point takes the exporter key, threaded end to end through a
+per-packet metadata value rather than through a family of `_from` / `_at`
+variants:
 
-- Add new key-aware entry points that thread the key end to end, e.g.
-  `process_packet_from(exporter_key, bytes)`,
-  `process_packet_from_at(exporter_key, bytes, receipt_time_ns)`, and the
-  matching `decode_packet_from[_at]` decode-only variants.
-- The decode-only sink must also become **scope-aware**. The existing sink is
-  `FnMut(u32, &FlowFields)`, which can only carry a bare domain and therefore
-  cannot convey the exporter key, the protocol tag, or a v5 engine — so the new
-  `decode_packet_from*` variants take a scope-aware sink, for example
-  `FnMut(exporter_key, &Scope, &FlowFields)` (or a small `RecordIdentity` struct).
-  Emitting only the domain `u32` here would defeat the attribution invariant for
+- Rust: `PacketMeta::now()` or `PacketMeta::at(receipt_time_ns)`, refined with
+  `.exporter(exporter_key)`, passed to `process(bytes, meta)`,
+  `decode(bytes, meta, sink)`, and `decode_fields(bytes, meta, sink)`. A
+  `PacketMeta` that names no exporter uses key `0`.
+- The decode-only sink is **scope-aware**: `FnMut(ExporterKey, Scope,
+  &FlowFields)`. A bare domain `u32` cannot convey the exporter key, the
+  protocol tag, or a v5 engine, and would defeat the attribution invariant for
   external aggregators handling multiple v5 engines or equal v9/IPFIX values.
-- The existing `process_packet` / `decode_packet` methods keep their current
-  signatures and become single-exporter convenience wrappers that pass key `0`,
-  so current callers and offline/one-source tools keep working unchanged. The
-  legacy `decode_packet[_at]` sink (`FnMut(u32, &FlowFields)`) is explicitly a
-  **lossy legacy adapter**: it reports the bare domain (and `0` for v5) and
-  cannot distinguish tagged scopes; multi-scope consumers must use the
-  scope-aware `decode_packet_from*` sink instead.
-- The FFI surface follows the same rule: add **new** `*_from[_at]` C functions
-  that take the key, and leave the existing `netflow_analyzer_process_packet[_at]`
-  / `netflow_analyzer_decode_packet[_at]` functions in place as key-`0`
-  wrappers. Do **not** add a parameter to an existing exported function — that
-  would break source compilation and the calling convention of already-linked
-  binaries. Regenerate the C header afterwards.
+- C: `NetflowAnalyzerPacketMeta` (16-byte big-endian `exporter_key`,
+  `receipt_time_ns` with the `NETFLOW_ANALYZER_META_RECEIPT_TIME` flag) passed
+  to `netflow_analyzer_process`, `netflow_analyzer_decode`, and
+  `netflow_analyzer_decode_fields`. The decode callback receives only the
+  record, which carries the exporter key and tagged scope.
+
+*History: the key-aware entry points were first added alongside the existing
+ones as `_from` / `_from_at` / `_from_addr_at` variants, with the key-`0`
+functions and a lossy domain-only decode sink kept for compatibility. Version
+0.4.0 (C ABI version 6) replaced those eleven entry points per language with
+the three above.*
 
 ### Alternative considered
 

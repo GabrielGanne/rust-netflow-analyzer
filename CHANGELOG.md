@@ -9,11 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `elements` module generated from the vendored IANA IPFIX registries (`data/iana/`): an `elements::*` constant per Information Element and `elements::lookup` for its name, abstract data type, semantics, units, and status. `make iana-check` compares the snapshot with iana.org; `make iana-update` refreshes it and regenerates the table.
-- Field-level decode-only path exposing every field of NetFlow v9 and IPFIX data and options records, including unknown and enterprise-specific elements, with their IANA metadata (for NetFlow v9, only field types 1-127, which RFC 7012 keeps compatible with IANA): `FlowContext::decode_fields_from_at` (`DataRecord`, `Field`) and, in C ABI version 5, `netflow_analyzer_decode_fields_from_addr_at` (`NetflowAnalyzerDataRecord`, `NetflowAnalyzerField`). Both return the number of records delivered, options records included; statistics are updated as on the other decode entry points, so options records count in `options_records_processed` and NetFlow v5 records, which are not delivered, still count in `data_records_processed`.
+- Field-level decode-only path exposing every field of NetFlow v9 and IPFIX data and options records, including unknown and enterprise-specific elements, with their IANA metadata (for NetFlow v9, only field types 1-127, which RFC 7012 keeps compatible with IANA): `FlowContext::decode_fields` (`DataRecord`, `Field`) and `netflow_analyzer_decode_fields` (`NetflowAnalyzerDataRecord`, `NetflowAnalyzerField`). Both return the number of records delivered, options records included; statistics are updated as on the other decode entry points, so options records count in `options_records_processed` and NetFlow v5 records, which are not delivered, still count in `data_records_processed`.
+- `PacketMeta` (Rust) and `NetflowAnalyzerPacketMeta` (C) carry the per-packet exporter key and optional receipt time; without a receipt time the packet is received now.
 
 ### Changed
+- **Breaking:** the packet entry points are consolidated into three calls taking a `PacketMeta`, mirrored one-to-one in C:
+
+  | Removed | Replacement |
+  | --- | --- |
+  | `process_packet`, `process_packet_at`, `process_packet_from`, `process_packet_from_at` | `process(bytes, meta)` |
+  | `decode_packet_scoped`, `decode_packet_scoped_at`, `decode_packet_from`, `decode_packet_from_at` | `decode(bytes, meta, sink)` |
+  | `decode_packet`, `decode_packet_at` (lossy domain-only sink) | `decode(bytes, meta, sink)`; `scope.observation_domain()` gives the old domain |
+  | `netflow_analyzer_process_packet{,_at,_from,_from_at,_from_addr_at}` | `netflow_analyzer_process(ctx, bytes, len, &meta)` |
+  | `netflow_analyzer_decode_packet{,_at,_from,_from_at,_from_addr_at}` | `netflow_analyzer_decode(ctx, bytes, len, &meta, cb, user_data)` |
+
+  `PacketMeta::now()` / `PacketMeta::at(ns)` select the receipt time and `.exporter(key)` the exporter. In C, zero a `NetflowAnalyzerPacketMeta`, set the 16-byte big-endian `exporter_key` (a 64-bit key `k` has its first 8 bytes zero), and set `receipt_time_ns` with `NETFLOW_ANALYZER_META_RECEIPT_TIME` for a capture timestamp.
+- **Breaking:** `NetflowAnalyzerRecordCallback` drops its leading `observation_domain_id` argument, which duplicated `record->observation_domain`; it now has the same signature as the flow callback.
 - C ABI packet entry points reject a `length` above `INT32_MAX` with `-1` before decoding, so the returned record count can no longer overflow `int32_t`.
-- C ABI version bumped to 5 for the new field-level decode entry point and structs; existing layouts and signatures are unchanged.
+- C ABI version bumped to 6 for the consolidated entry points, the packet metadata struct, the record callback signature, and the field-level decode structs (ABI version 5 was never released).
 - The decoder's hand-written Information Element identifiers are replaced by the generated `elements` constants.
 - Documentation: the README is an overview that links to the docs and examples. Threading and lifecycle rules moved to `docs/architecture.md`, FFI error codes and panic handling to `ffi/README.md`, and input limits to `docs/deployment-hardening.md`.
 

@@ -125,6 +125,14 @@ static_assert(offsetof(NetflowAnalyzerDataRecord, flags) == 35, "DataRecord layo
 static_assert(offsetof(NetflowAnalyzerDataRecord, reserved_u32) == 36, "DataRecord layout changed");
 static_assert(offsetof(NetflowAnalyzerDataRecord, reserved) == 40, "DataRecord reserved tail moved");
 
+/* NetflowAnalyzerPacketMeta: 16-byte exporter key, receipt time, flags, reserved u32. */
+static_assert(sizeof(NetflowAnalyzerPacketMeta) == 32, "PacketMeta size changed (ABI break)");
+static_assert(NFA_ALIGNOF(NetflowAnalyzerPacketMeta) == 8, "PacketMeta alignment changed (ABI break)");
+static_assert(offsetof(NetflowAnalyzerPacketMeta, exporter_key) == 0, "PacketMeta layout changed");
+static_assert(offsetof(NetflowAnalyzerPacketMeta, receipt_time_ns) == 16, "PacketMeta layout changed");
+static_assert(offsetof(NetflowAnalyzerPacketMeta, flags) == 24, "PacketMeta layout changed");
+static_assert(offsetof(NetflowAnalyzerPacketMeta, reserved_u32) == 28, "PacketMeta reserved tail moved");
+
 /*
  * A reference to every exported function. Taking each address forces the
  * compiler to see a C-linkage declaration for it (in both C and C++ builds of
@@ -143,16 +151,8 @@ const nfa_anyfn netflow_analyzer_abi_export_probe[] = {
     (nfa_anyfn)netflow_analyzer_flush,
     (nfa_anyfn)netflow_analyzer_age_at,
     (nfa_anyfn)netflow_analyzer_purge_exporter,
-    (nfa_anyfn)netflow_analyzer_process_packet,
-    (nfa_anyfn)netflow_analyzer_process_packet_at,
-    (nfa_anyfn)netflow_analyzer_process_packet_from,
-    (nfa_anyfn)netflow_analyzer_process_packet_from_at,
-    (nfa_anyfn)netflow_analyzer_decode_packet,
-    (nfa_anyfn)netflow_analyzer_decode_packet_at,
-    (nfa_anyfn)netflow_analyzer_decode_packet_from,
-    (nfa_anyfn)netflow_analyzer_decode_packet_from_at,
     (nfa_anyfn)netflow_analyzer_purge_exporter_addr,
-    (nfa_anyfn)netflow_analyzer_process_packet_from_addr_at,
-    (nfa_anyfn)netflow_analyzer_decode_packet_from_addr_at,
-    (nfa_anyfn)netflow_analyzer_decode_fields_from_addr_at,
+    (nfa_anyfn)netflow_analyzer_process,
+    (nfa_anyfn)netflow_analyzer_decode,
+    (nfa_anyfn)netflow_analyzer_decode_fields,
 };

@@ -10,18 +10,20 @@ be aged and flushed concurrently.
 ## Quick start
 
 ```rust,no_run
-use netflow_analyzer_core::FlowContext;
+use netflow_analyzer_core::{FlowContext, PacketMeta};
 
 let datagram: &[u8] = /* a raw exported NetFlow/IPFIX datagram */ &[];
 let ctx = FlowContext::new();
-let records = ctx.process_packet(datagram)?;
+let records = ctx.process(datagram, PacketMeta::now())?;
 println!("decoded {records} data records");
 let stats = ctx.stats();
 # Ok::<(), netflow_analyzer_core::PacketError>(())
 ```
 
-Use `decode_packet`/`decode_packet_at` for a decode-only path that delivers each
-record to a sink without touching the flow cache.
+`PacketMeta` carries the exporter key and receipt time: `PacketMeta::now()` or
+`PacketMeta::at(receipt_time_ns)`, refined with `.exporter(key)`. Use `decode`
+for a decode-only path that delivers each record to a sink without touching the
+flow cache, and `decode_fields` to walk every field of every v9/IPFIX record.
 
 ## Aggregation semantics
 

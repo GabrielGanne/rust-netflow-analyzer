@@ -940,7 +940,7 @@ fn walk_record_fields<'r>(
 
 /// One data record as laid out by its template, borrowed from the packet.
 ///
-/// Delivered by [`crate::FlowContext::decode_fields_from_at`] for flow and
+/// Delivered by [`crate::FlowContext::decode_fields`] for flow and
 /// options data records alike, so every field can be inspected, including
 /// unknown and enterprise-specific ones that [`FlowFields`] does not normalize.
 #[derive(Debug, Clone, Copy)]

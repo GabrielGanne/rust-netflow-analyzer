@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Throughput benchmarks for the core ingestion path, [`FlowContext::process_packet`].
+//! Throughput benchmarks for the core ingestion path, [`FlowContext::process`].
 //!
 //! Each benchmark reuses a single long-lived `FlowContext` (mirroring the
 //! production model where one engine is shared across workers) and repeatedly
@@ -24,7 +24,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
-use netflow_analyzer_core::FlowContext;
+use netflow_analyzer_core::{FlowContext, PacketMeta};
 
 /// Length of the v9 header plus the template FlowSet built by [`v9_packet`].
 const V9_TEMPLATE_PREFIX: usize = 20 + 36;
@@ -176,7 +176,9 @@ fn bench_process_packet(c: &mut Criterion) {
         group.bench_function("v9_single_record", |b| {
             let ctx = FlowContext::new();
             b.iter(|| {
-                let n = ctx.process_packet(black_box(&packet)).expect("parse ok");
+                let n = ctx
+                    .process(black_box(&packet), PacketMeta::now())
+                    .expect("parse ok");
                 black_box(n);
             });
         });
@@ -191,7 +193,9 @@ fn bench_process_packet(c: &mut Criterion) {
         group.bench_function("v9_thirty_records", |b| {
             let ctx = FlowContext::new();
             b.iter(|| {
-                let n = ctx.process_packet(black_box(&packet)).expect("parse ok");
+                let n = ctx
+                    .process(black_box(&packet), PacketMeta::now())
+                    .expect("parse ok");
                 black_box(n);
             });
         });
@@ -205,7 +209,9 @@ fn bench_process_packet(c: &mut Criterion) {
         group.bench_function("ipfix_single_record", |b| {
             let ctx = FlowContext::new();
             b.iter(|| {
-                let n = ctx.process_packet(black_box(&packet)).expect("parse ok");
+                let n = ctx
+                    .process(black_box(&packet), PacketMeta::now())
+                    .expect("parse ok");
                 black_box(n);
             });
         });
@@ -219,7 +225,9 @@ fn bench_process_packet(c: &mut Criterion) {
         group.bench_function("v5_thirty_records", |b| {
             let ctx = FlowContext::new();
             b.iter(|| {
-                let n = ctx.process_packet(black_box(&packet)).expect("parse ok");
+                let n = ctx
+                    .process(black_box(&packet), PacketMeta::now())
+                    .expect("parse ok");
                 black_box(n);
             });
         });
@@ -234,7 +242,9 @@ fn bench_process_packet(c: &mut Criterion) {
             b.iter_batched(
                 FlowContext::new,
                 |ctx| {
-                    let n = ctx.process_packet(black_box(&packet)).expect("parse ok");
+                    let n = ctx
+                        .process(black_box(&packet), PacketMeta::now())
+                        .expect("parse ok");
                     black_box(n);
                 },
                 BatchSize::SmallInput,
@@ -270,9 +280,12 @@ fn bench_records_per_packet(c: &mut Criterion) {
         let data = v9_data_only_packet(records);
         group.bench_function(format!("warm_template/{records}r_{}B", data.len()), |b| {
             let ctx = FlowContext::new();
-            ctx.process_packet(&v9_packet(0)).expect("template ok");
+            ctx.process(&v9_packet(0), PacketMeta::now())
+                .expect("template ok");
             b.iter(|| {
-                let n = ctx.process_packet(black_box(&data)).expect("parse ok");
+                let n = ctx
+                    .process(black_box(&data), PacketMeta::now())
+                    .expect("parse ok");
                 assert_eq!(n, records);
             });
         });
@@ -281,7 +294,9 @@ fn bench_records_per_packet(c: &mut Criterion) {
         group.bench_function(format!("template_resent/{records}r_{}B", full.len()), |b| {
             let ctx = FlowContext::new();
             b.iter(|| {
-                let n = ctx.process_packet(black_box(&full)).expect("parse ok");
+                let n = ctx
+                    .process(black_box(&full), PacketMeta::now())
+                    .expect("parse ok");
                 assert_eq!(n, records);
             });
         });
@@ -303,10 +318,11 @@ fn bench_flow_cache(c: &mut Criterion) {
     group.bench_function("hit_64k_resident", |b| {
         let ctx = FlowContext::new();
         let mut packet = v9_data_only_packet(RECORDS);
-        ctx.process_packet(&v9_packet(0)).expect("template ok");
+        ctx.process(&v9_packet(0), PacketMeta::now())
+            .expect("template ok");
         for first in (0..HIT_POOL).step_by(RECORDS) {
             set_flows(&mut packet, RECORDS, first);
-            ctx.process_packet(&packet).expect("parse ok");
+            ctx.process(&packet, PacketMeta::now()).expect("parse ok");
         }
         let resident = ctx.active_flows();
         let warmed = HIT_POOL.div_ceil(RECORDS as u32) * RECORDS as u32;
@@ -314,7 +330,10 @@ fn bench_flow_cache(c: &mut Criterion) {
         b.iter(|| {
             set_flows(&mut packet, RECORDS, first);
             first = (first + RECORDS as u32) % warmed;
-            black_box(ctx.process_packet(black_box(&packet)).expect("parse ok"));
+            black_box(
+                ctx.process(black_box(&packet), PacketMeta::now())
+                    .expect("parse ok"),
+            );
         });
         assert_eq!(ctx.active_flows(), resident, "every record was a hit");
     });
@@ -322,7 +341,8 @@ fn bench_flow_cache(c: &mut Criterion) {
     group.bench_function("miss_new_flow", |b| {
         let ctx = FlowContext::new();
         let mut packet = v9_data_only_packet(RECORDS);
-        ctx.process_packet(&v9_packet(0)).expect("template ok");
+        ctx.process(&v9_packet(0), PacketMeta::now())
+            .expect("template ok");
         b.iter_custom(|iters| {
             let mut elapsed = Duration::ZERO;
             let mut first = 0u32;
@@ -333,7 +353,10 @@ fn bench_flow_cache(c: &mut Criterion) {
                 for _ in 0..chunk {
                     set_flows(&mut packet, RECORDS, first);
                     first = first.wrapping_add(RECORDS as u32);
-                    black_box(ctx.process_packet(black_box(&packet)).expect("parse ok"));
+                    black_box(
+                        ctx.process(black_box(&packet), PacketMeta::now())
+                            .expect("parse ok"),
+                    );
                 }
                 elapsed += start.elapsed();
                 done += chunk;

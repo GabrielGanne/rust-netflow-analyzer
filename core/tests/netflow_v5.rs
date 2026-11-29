@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use common::sample_v5_packet;
 use netflow_analyzer_core::records::FlowRecord;
-use netflow_analyzer_core::FlowContext;
+use netflow_analyzer_core::{FlowContext, PacketMeta};
 
 #[test]
 fn decodes_v5_packet_with_multiple_records() {
@@ -20,7 +20,7 @@ fn decodes_v5_packet_with_multiple_records() {
         ([192, 168, 0, 2], [10, 0, 0, 2], 9, 900, 4321, 443, 6),
     ]);
 
-    let processed = ctx.process_packet(&packet).expect("parse ok");
+    let processed = ctx.process(&packet, PacketMeta::now()).expect("parse ok");
     assert_eq!(processed, 2);
     assert_eq!(ctx.active_flows(), 2);
 
@@ -52,7 +52,7 @@ fn v5_count_is_bounded_by_buffer() {
     // Overwrite the count field (bytes 2..4) with an inflated value.
     packet[2..4].copy_from_slice(&5u16.to_be_bytes());
 
-    let processed = ctx.process_packet(&packet).expect("parse ok");
+    let processed = ctx.process(&packet, PacketMeta::now()).expect("parse ok");
     assert_eq!(processed, 1);
     assert_eq!(ctx.active_flows(), 1);
 }
@@ -65,7 +65,7 @@ fn v5_header_sampling_interval_scales_counters() {
     packet[22..24].copy_from_slice(&(0x4000u16 | 100).to_be_bytes());
 
     let mut seen = Vec::new();
-    ctx.decode_packet(&packet, &mut |_, fields| {
+    ctx.decode(&packet, PacketMeta::now(), &mut |_, _, fields| {
         seen.push((fields.packets, fields.bytes))
     })
     .expect("parse ok");
@@ -79,7 +79,7 @@ fn v5_header_sampling_interval_of_one_is_unsampled() {
     packet[22..24].copy_from_slice(&1u16.to_be_bytes());
 
     let mut seen = Vec::new();
-    ctx.decode_packet(&packet, &mut |_, fields| {
+    ctx.decode(&packet, PacketMeta::now(), &mut |_, _, fields| {
         seen.push((fields.packets, fields.bytes))
     })
     .expect("parse ok");

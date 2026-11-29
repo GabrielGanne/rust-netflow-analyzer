@@ -15,11 +15,12 @@
 //!
 //! - **Lifecycle**: `netflow_analyzer_create` creates an engine instance and starts the
 //!   background aging worker; `netflow_analyzer_destroy` stops aging and reclaims all resources.
-//! - **Packet Processing**: `netflow_analyzer_process_packet` (fused decode + aggregation)
-//!   and `netflow_analyzer_decode_packet` (per-record callback without flow-cache
-//!   aggregation; template, clock, and sampling state is still retained per exporter).
-//! - **Exporter Scoping**: Key-aware symbols (`_from` and `_from_at`) allow one engine
-//!   context to track multiple exporters concurrently without template or flow collisions.
+//! - **Packet Processing**: `netflow_analyzer_process` (fused decode + aggregation),
+//!   `netflow_analyzer_decode` (per-record callback without flow-cache aggregation;
+//!   template, clock, and sampling state is still retained per exporter), and
+//!   `netflow_analyzer_decode_fields` (every field of every v9/IPFIX record).
+//! - **Exporter Scoping**: the `NetflowAnalyzerPacketMeta` exporter key lets one engine
+//!   context track multiple exporters concurrently without template or flow collisions.
 //! - **Telemetry**: `netflow_analyzer_get_stats` returns a point-in-time snapshot of
 //!   parsing diagnostics and resident flow counts.
 
@@ -35,7 +36,7 @@ use netflow_analyzer_core::records::{
 };
 use netflow_analyzer_core::scope::{ExporterKey, Scope};
 use netflow_analyzer_core::stats::NetflowAnalyzerStats;
-use netflow_analyzer_core::{EngineConfig, FlowContext, PacketError};
+use netflow_analyzer_core::{EngineConfig, FlowContext, PacketError, PacketMeta};
 
 // Protocol discriminator values for `NetflowAnalyzerFlowRecord::scope_protocol`.
 // These are literals (rather than re-exports of the core `scope` constants)
@@ -54,7 +55,7 @@ pub const NETFLOW_ANALYZER_SCOPE_V5: u8 = 2;
 /// compare this compile-time value from the header against
 /// [`netflow_analyzer_abi_version`] at runtime to detect a header/library
 /// mismatch before using the API.
-pub const NETFLOW_ANALYZER_ABI_VERSION: u32 = 5;
+pub const NETFLOW_ANALYZER_ABI_VERSION: u32 = 6;
 
 /// C-compatible callback invoked whenever a flow is emitted: from the
 /// background aging thread on idle eviction or active-timeout rollover, and
@@ -102,14 +103,13 @@ pub const NETFLOW_ANALYZER_ABI_VERSION: u32 = 5;
 pub type NetflowAnalyzerFlowCallback =
     Option<extern "C" fn(record: *const NetflowAnalyzerFlowRecord, user_data: *mut c_void)>;
 
-/// C-compatible callback invoked once per decoded data record on the decode-only
-/// path (`netflow_analyzer_decode_packet*`), before any aggregation. The
-/// `observation_domain_id` scopes the record (NetFlow v5 reports `0`); it is
-/// redundant with `record->observation_domain` and kept only for source
-/// compatibility until the next signature-breaking ABI change.
+/// C-compatible callback invoked once per decoded flow record by
+/// `netflow_analyzer_decode`, before any aggregation. The record carries its
+/// exporter key and protocol-tagged scope. Since ABI version 6 it has the
+/// same signature as [`NetflowAnalyzerFlowCallback`].
 ///
 /// Unlike [`NetflowAnalyzerFlowCallback`], this callback is **not** registered
-/// on the context: it is passed to a single `netflow_analyzer_decode_packet*`
+/// on the context: it is passed to a single `netflow_analyzer_decode`
 /// call and used only during that call. Contract:
 ///
 /// - Non-null: the callback pointer passed to the decode function must be a
@@ -118,7 +118,7 @@ pub type NetflowAnalyzerFlowCallback =
 ///   valid for the duration of the call; `user_data` is whatever was passed to
 ///   that decode call and may be null.
 /// - Thread: it always runs **synchronously on the thread that called
-///   `netflow_analyzer_decode_packet*`** — never the aging thread.
+///   `netflow_analyzer_decode`** — never the aging thread.
 /// - `record` lifetime: the pointer is borrowed and valid only for the duration
 ///   of the call. Copy out any fields you need to retain; never store it.
 /// - `user_data` lifetime: the decode call only needs it to stay valid until
@@ -126,18 +126,13 @@ pub type NetflowAnalyzerFlowCallback =
 /// - Reentrancy and duration: the engine holds no internal cache lock while
 ///   invoking the callback, so calling back into the engine does not deadlock.
 ///   Do **not** purge the exporter being decoded from within this callback: the
-///   enclosing `netflow_analyzer_decode_packet*` call keeps walking later Sets
+///   enclosing `netflow_analyzer_decode` call keeps walking later Sets
 ///   afterward and can repopulate that key's template/clock state, defeating the
 ///   purge — defer a same-key purge until the decode call returns. It must
 ///   **not** call `netflow_analyzer_destroy`, and it should return promptly and
 ///   must not block.
-pub type NetflowAnalyzerRecordCallback = Option<
-    extern "C" fn(
-        observation_domain_id: u32,
-        record: *const NetflowAnalyzerFlowRecord,
-        user_data: *mut c_void,
-    ),
->;
+pub type NetflowAnalyzerRecordCallback =
+    Option<extern "C" fn(record: *const NetflowAnalyzerFlowRecord, user_data: *mut c_void)>;
 
 /// One field of a [`NetflowAnalyzerDataRecord`]. Added in ABI version 5.
 ///
@@ -203,11 +198,11 @@ pub struct NetflowAnalyzerDataRecord {
 }
 
 /// C-compatible callback invoked once per data record by
-/// `netflow_analyzer_decode_fields_from_addr_at`. It follows the same contract
+/// `netflow_analyzer_decode_fields`. It follows the same contract
 /// as [`NetflowAnalyzerRecordCallback`]:
 ///
 /// - Thread: it runs synchronously on the thread that called
-///   `netflow_analyzer_decode_fields_from_addr_at`, never the aging thread.
+///   `netflow_analyzer_decode_fields`, never the aging thread.
 /// - Lifetime: `record`, its `fields` array, and every `value`, `name`, and
 ///   `units` pointer are borrowed for the duration of the call only. Copy out
 ///   anything you need to retain; never store the pointers.
@@ -218,6 +213,60 @@ pub struct NetflowAnalyzerDataRecord {
 ///   `netflow_analyzer_destroy`, and return promptly without blocking.
 pub type NetflowAnalyzerDataRecordCallback =
     Option<extern "C" fn(record: *const NetflowAnalyzerDataRecord, user_data: *mut c_void)>;
+
+/// Per-packet inputs of `netflow_analyzer_process`, `netflow_analyzer_decode`,
+/// and `netflow_analyzer_decode_fields`, mirroring the Rust `PacketMeta`.
+/// Added in ABI version 6.
+///
+/// Zero-initialize the whole struct, then set what applies: an all-zero value
+/// is the reserved single-exporter key, received now.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetflowAnalyzerPacketMeta {
+    /// 128-bit exporter key in big-endian (network) order, so a raw IPv6 (or
+    /// IPv4-mapped) exporter address can be copied in as is. See
+    /// `docs/exporter-identity.md` for the exporter-key contract.
+    ///
+    /// A 64-bit key `k` is the same key with the first 8 bytes zero and `k`
+    /// stored **big-endian** in the last 8 bytes. Do not `memcpy` a native
+    /// `uint64_t` there: on a little-endian host that stores a byte-swapped,
+    /// different key, and nothing reports the mistake. Store it byte by byte:
+    ///
+    /// ```c
+    /// for (int i = 0; i < 8; i++)
+    ///     meta.exporter_key[15 - i] = (uint8_t)(k >> (8 * i));
+    /// ```
+    ///
+    /// Emitted records carry the key as native integers: `exporter_key_hi`
+    /// holds bytes 0-7 and `exporter_key` bytes 8-15, each read big-endian.
+    /// Passing a key from a record back in therefore takes the same
+    /// big-endian store for both halves.
+    pub exporter_key: [u8; 16],
+    /// Unix-nanosecond receipt timestamp, used only with
+    /// `NETFLOW_ANALYZER_META_RECEIPT_TIME`. Capture readers should pass the
+    /// packet's capture timestamp.
+    pub receipt_time_ns: u64,
+    /// `NETFLOW_ANALYZER_META_*` flags. Without
+    /// `NETFLOW_ANALYZER_META_RECEIPT_TIME`, the packet is received now (wall
+    /// clock read at decode time).
+    pub flags: u32,
+    /// Reserved for a future field. The caller must zero it; ignored today.
+    pub reserved_u32: u32,
+}
+
+/// `receipt_time_ns` holds the receipt timestamp.
+pub const NETFLOW_ANALYZER_META_RECEIPT_TIME: u32 = 1 << 0;
+
+impl NetflowAnalyzerPacketMeta {
+    fn to_core(self) -> PacketMeta {
+        let meta = if self.flags & NETFLOW_ANALYZER_META_RECEIPT_TIME != 0 {
+            PacketMeta::at(self.receipt_time_ns)
+        } else {
+            PacketMeta::now()
+        };
+        meta.exporter(ExporterKey::from_be_bytes(self.exporter_key))
+    }
+}
 
 /// The field's element is enterprise specific (`enterprise_number` is valid).
 pub const NETFLOW_ANALYZER_FIELD_ENTERPRISE: u8 = 1 << 0;
@@ -300,8 +349,9 @@ pub struct NetflowAnalyzerConfig {
     pub max_clock_skew_ns: u64,
     /// Nonzero selects manual aging: no background wall-clock aging thread is
     /// started, and the host drives aging and template expiry with
-    /// [`netflow_analyzer_age_at`]. Use it with the `*_at` entry points, for
-    /// example for capture replay. Zero keeps the background thread.
+    /// [`netflow_analyzer_age_at`]. Use it with packets carrying
+    /// `NETFLOW_ANALYZER_META_RECEIPT_TIME`, for example for capture replay.
+    /// Zero keeps the background thread.
     pub manual_aging: u64,
     /// Reserved for future settings. The caller must zero these (zero-initialize
     /// the whole struct); the engine ignores them today, so a new field added
@@ -390,16 +440,16 @@ pub extern "C" fn netflow_analyzer_abi_version() -> u32 {
 /// the aging thread can deliver flows at any time until then.
 ///
 /// A **null `callback`** creates a decode-only context: no aging thread is
-/// started, the `netflow_analyzer_process_packet*` entry points return `-1`,
-/// `netflow_analyzer_flush` is a no-op, and only the
-/// `netflow_analyzer_decode_packet*` entry points (plus stats and purge) are
-/// usable. The flow-cache settings in `config` are then ignored.
+/// started, `netflow_analyzer_process` returns `-1`,
+/// `netflow_analyzer_flush` is a no-op, and only `netflow_analyzer_decode` and
+/// `netflow_analyzer_decode_fields` (plus stats and purge) are usable. The
+/// flow-cache settings in `config` are then ignored.
 ///
 /// With a callback and a nonzero `config->manual_aging`, no aging thread is
 /// started either: flows are emitted only by `netflow_analyzer_age_at`,
 /// `netflow_analyzer_flush`, and purge. This is the mode for capture replay
-/// through the `*_at` entry points, whose timestamps the wall-clock thread
-/// would otherwise age against.
+/// with `NETFLOW_ANALYZER_META_RECEIPT_TIME` timestamps, which the wall-clock
+/// thread would otherwise age against.
 ///
 /// Returns null on failure to spawn the background aging thread.
 ///
@@ -512,149 +562,77 @@ pub unsafe extern "C" fn netflow_analyzer_get_stats(
     })
 }
 
-/// Core processing entry point called by C worker threads when a datagram
-/// arrives. Returns the number of data records decoded, or a negative error
-/// code (`-1` invalid arguments, including a `length` above `INT32_MAX`, `-2`
-/// malformed packet, `-3` clock rejection, `-4` internal error / caught panic).
+/// Maps a decode result to the C return convention.
+fn status(result: Result<usize, PacketError>) -> i32 {
+    match result {
+        Ok(records) => records as i32,
+        Err(PacketError::ClockSkewExceeded) => -3,
+        Err(_) => -2,
+    }
+}
+
+/// Fused decode + aggregate: decodes one datagram and folds its flow records
+/// into the cache, updating template, clock, and sampling state for
+/// `meta->exporter_key`. Requires a context created with a flow callback.
+/// Added in ABI version 6.
+///
+/// Returns the number of flow records decoded, or a negative error code (`-1`
+/// invalid arguments, including a decode-only context or a `length` above
+/// `INT32_MAX`, `-2` malformed packet, `-3` clock rejection, `-4` internal
+/// error / caught panic). A record the flow cache rejects at its `max_flows`
+/// cap is still counted: it is not cached and increments `flows_dropped`
+/// instead.
 ///
 /// # Safety
-/// `ctx` must be a valid context pointer and `packet_bytes` must point to at
-/// least `length` readable bytes that are not modified until the call returns.
+/// `ctx` must be null or a valid context pointer; `packet_bytes` must be null
+/// or point to `length` readable bytes that are not modified until the call
+/// returns; `meta` must be null or point to a valid
+/// [`NetflowAnalyzerPacketMeta`].
 #[no_mangle]
-pub unsafe extern "C" fn netflow_analyzer_process_packet(
+pub unsafe extern "C" fn netflow_analyzer_process(
     ctx: *const NetflowAnalyzerContext,
     packet_bytes: *const u8,
     length: u32,
+    meta: *const NetflowAnalyzerPacketMeta,
 ) -> i32 {
     guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
-        if ctx.is_null() || packet_bytes.is_null() || (*ctx).callback.is_none() {
+        if ctx.is_null() || packet_bytes.is_null() || meta.is_null() || (*ctx).callback.is_none() {
             return -1;
         }
         let Some(data) = packet_slice(packet_bytes, length) else {
             return -1;
         };
-        match (*ctx).internal.process_packet(data) {
-            Ok(records) => records as i32,
-            Err(PacketError::ClockSkewExceeded) => -3,
-            Err(_) => -2,
-        }
+        status((*ctx).internal.process(data, (*meta).to_core()))
     })
 }
 
-/// Processing entry point with an explicit Unix-nanosecond receipt timestamp.
-/// This is the preferred entry point for offline packet-capture readers.
+/// Decode-only counterpart of [`netflow_analyzer_process`]: parses a datagram
+/// and invokes `callback` once per decoded flow record, **without**
+/// aggregating into the flow cache, so a host can run the parser as an
+/// independent stage feeding its own aggregator. Template, clock, and sampling
+/// state is still retained per exporter (it is required to decode later
+/// packets), so any context can be used. Byte and packet counters are scaled
+/// by the sampling ratio. Options data records are counted but not emitted.
+/// Added in ABI version 6.
+///
+/// Returns the number of flow records decoded, or a negative error code (`-1`
+/// invalid arguments, including a `length` above `INT32_MAX`, `-2` malformed
+/// packet, `-3` clock rejection, `-4` internal error / caught panic).
 ///
 /// # Safety
-/// The pointer requirements are identical to [`netflow_analyzer_process_packet`].
+/// As [`netflow_analyzer_process`], and `packet_bytes` must not be modified
+/// from `callback` either. `user_data` is passed through unchanged.
 #[no_mangle]
-pub unsafe extern "C" fn netflow_analyzer_process_packet_at(
+pub unsafe extern "C" fn netflow_analyzer_decode(
     ctx: *const NetflowAnalyzerContext,
     packet_bytes: *const u8,
     length: u32,
-    receipt_time_ns: u64,
-) -> i32 {
-    guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
-        if ctx.is_null() || packet_bytes.is_null() || (*ctx).callback.is_none() {
-            return -1;
-        }
-        let Some(data) = packet_slice(packet_bytes, length) else {
-            return -1;
-        };
-        match (*ctx).internal.process_packet_at(data, receipt_time_ns) {
-            Ok(records) => records as i32,
-            Err(PacketError::ClockSkewExceeded) => -3,
-            Err(_) => -2,
-        }
-    })
-}
-
-/// Like [`netflow_analyzer_process_packet`], but scopes all template, clock, and
-/// flow state to the caller-supplied `exporter_key` and stamps it onto emitted
-/// records, so one context can serve many exporters without their state
-/// colliding. See `docs/exporter-identity.md` for the exporter-key contract.
-///
-/// # Safety
-/// The pointer requirements are identical to [`netflow_analyzer_process_packet`].
-#[no_mangle]
-pub unsafe extern "C" fn netflow_analyzer_process_packet_from(
-    ctx: *const NetflowAnalyzerContext,
-    exporter_key: u64,
-    packet_bytes: *const u8,
-    length: u32,
-) -> i32 {
-    guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
-        if ctx.is_null() || packet_bytes.is_null() || (*ctx).callback.is_none() {
-            return -1;
-        }
-        let Some(data) = packet_slice(packet_bytes, length) else {
-            return -1;
-        };
-        match (*ctx)
-            .internal
-            .process_packet_from(exporter_key.into(), data)
-        {
-            Ok(records) => records as i32,
-            Err(PacketError::ClockSkewExceeded) => -3,
-            Err(_) => -2,
-        }
-    })
-}
-
-/// Like [`netflow_analyzer_process_packet_from`], with an explicit
-/// Unix-nanosecond receipt timestamp.
-///
-/// # Safety
-/// The pointer requirements are identical to [`netflow_analyzer_process_packet`].
-#[no_mangle]
-pub unsafe extern "C" fn netflow_analyzer_process_packet_from_at(
-    ctx: *const NetflowAnalyzerContext,
-    exporter_key: u64,
-    packet_bytes: *const u8,
-    length: u32,
-    receipt_time_ns: u64,
-) -> i32 {
-    guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
-        if ctx.is_null() || packet_bytes.is_null() || (*ctx).callback.is_none() {
-            return -1;
-        }
-        let Some(data) = packet_slice(packet_bytes, length) else {
-            return -1;
-        };
-        match (*ctx)
-            .internal
-            .process_packet_from_at(exporter_key.into(), data, receipt_time_ns)
-        {
-            Ok(records) => records as i32,
-            Err(PacketError::ClockSkewExceeded) => -3,
-            Err(_) => -2,
-        }
-    })
-}
-
-/// Decode-only entry point: parses a datagram and invokes `callback` once per
-/// decoded data record, **without** aggregating into the flow cache. Template
-/// state is still updated (it is required to decode). Returns the number of data
-/// records decoded, or a negative error code (`-1` invalid arguments, including
-/// a `length` above `INT32_MAX`, `-2` malformed packet, `-3` clock rejection,
-/// `-4` internal error / caught panic).
-///
-/// This lets a host run the parser as an independent stage and feed its own
-/// aggregator, mirroring the local `netflow-parser` node.
-///
-/// # Safety
-/// `ctx` must be a valid context pointer and `packet_bytes` must point to at
-/// least `length` readable bytes that are not modified until the call returns,
-/// including from `callback`. `user_data` is passed through unchanged.
-#[no_mangle]
-pub unsafe extern "C" fn netflow_analyzer_decode_packet(
-    ctx: *const NetflowAnalyzerContext,
-    packet_bytes: *const u8,
-    length: u32,
+    meta: *const NetflowAnalyzerPacketMeta,
     callback: NetflowAnalyzerRecordCallback,
     user_data: *mut c_void,
 ) -> i32 {
     guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
-        if ctx.is_null() || packet_bytes.is_null() {
+        if ctx.is_null() || packet_bytes.is_null() || meta.is_null() {
             return -1;
         }
         // Reject a null callback rather than call an invalid function pointer.
@@ -666,153 +644,9 @@ pub unsafe extern "C" fn netflow_analyzer_decode_packet(
         };
         let mut sink = |exporter: ExporterKey, scope: Scope, fields: &FlowFields| {
             let record = fields.to_ffi(exporter, scope);
-            callback(
-                scope.observation_domain(),
-                &record as *const NetflowAnalyzerFlowRecord,
-                user_data,
-            );
+            callback(&record as *const NetflowAnalyzerFlowRecord, user_data);
         };
-        match (*ctx).internal.decode_packet_scoped(data, &mut sink) {
-            Ok(records) => records as i32,
-            Err(PacketError::ClockSkewExceeded) => -3,
-            Err(_) => -2,
-        }
-    })
-}
-
-/// Decode-only entry point with an explicit Unix-nanosecond receipt timestamp.
-/// Preferred for offline packet-capture readers.
-///
-/// # Safety
-/// The pointer requirements are identical to [`netflow_analyzer_decode_packet`].
-#[no_mangle]
-pub unsafe extern "C" fn netflow_analyzer_decode_packet_at(
-    ctx: *const NetflowAnalyzerContext,
-    packet_bytes: *const u8,
-    length: u32,
-    receipt_time_ns: u64,
-    callback: NetflowAnalyzerRecordCallback,
-    user_data: *mut c_void,
-) -> i32 {
-    guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
-        if ctx.is_null() || packet_bytes.is_null() {
-            return -1;
-        }
-        // Reject a null callback rather than call an invalid function pointer.
-        let Some(callback) = callback else {
-            return -1;
-        };
-        let Some(data) = packet_slice(packet_bytes, length) else {
-            return -1;
-        };
-        let mut sink = |exporter: ExporterKey, scope: Scope, fields: &FlowFields| {
-            let record = fields.to_ffi(exporter, scope);
-            callback(
-                scope.observation_domain(),
-                &record as *const NetflowAnalyzerFlowRecord,
-                user_data,
-            );
-        };
-        match (*ctx)
-            .internal
-            .decode_packet_scoped_at(data, receipt_time_ns, &mut sink)
-        {
-            Ok(records) => records as i32,
-            Err(PacketError::ClockSkewExceeded) => -3,
-            Err(_) => -2,
-        }
-    })
-}
-
-/// Like [`netflow_analyzer_decode_packet`], but scopes decoding to the
-/// caller-supplied `exporter_key`, which is stamped onto each emitted record.
-/// See `docs/exporter-identity.md` for the exporter-key contract.
-///
-/// # Safety
-/// The pointer requirements are identical to [`netflow_analyzer_decode_packet`].
-#[no_mangle]
-pub unsafe extern "C" fn netflow_analyzer_decode_packet_from(
-    ctx: *const NetflowAnalyzerContext,
-    exporter_key: u64,
-    packet_bytes: *const u8,
-    length: u32,
-    callback: NetflowAnalyzerRecordCallback,
-    user_data: *mut c_void,
-) -> i32 {
-    guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
-        if ctx.is_null() || packet_bytes.is_null() {
-            return -1;
-        }
-        // Reject a null callback rather than call an invalid function pointer.
-        let Some(callback) = callback else {
-            return -1;
-        };
-        let Some(data) = packet_slice(packet_bytes, length) else {
-            return -1;
-        };
-        let mut sink = |exporter: ExporterKey, scope: Scope, fields: &FlowFields| {
-            let record = fields.to_ffi(exporter, scope);
-            callback(
-                scope.observation_domain(),
-                &record as *const NetflowAnalyzerFlowRecord,
-                user_data,
-            );
-        };
-        match (*ctx)
-            .internal
-            .decode_packet_from(exporter_key.into(), data, &mut sink)
-        {
-            Ok(records) => records as i32,
-            Err(PacketError::ClockSkewExceeded) => -3,
-            Err(_) => -2,
-        }
-    })
-}
-
-/// Like [`netflow_analyzer_decode_packet_from`], with an explicit
-/// Unix-nanosecond receipt timestamp.
-///
-/// # Safety
-/// The pointer requirements are identical to [`netflow_analyzer_decode_packet`].
-#[no_mangle]
-pub unsafe extern "C" fn netflow_analyzer_decode_packet_from_at(
-    ctx: *const NetflowAnalyzerContext,
-    exporter_key: u64,
-    packet_bytes: *const u8,
-    length: u32,
-    receipt_time_ns: u64,
-    callback: NetflowAnalyzerRecordCallback,
-    user_data: *mut c_void,
-) -> i32 {
-    guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
-        if ctx.is_null() || packet_bytes.is_null() {
-            return -1;
-        }
-        // Reject a null callback rather than call an invalid function pointer.
-        let Some(callback) = callback else {
-            return -1;
-        };
-        let Some(data) = packet_slice(packet_bytes, length) else {
-            return -1;
-        };
-        let mut sink = |exporter: ExporterKey, scope: Scope, fields: &FlowFields| {
-            let record = fields.to_ffi(exporter, scope);
-            callback(
-                scope.observation_domain(),
-                &record as *const NetflowAnalyzerFlowRecord,
-                user_data,
-            );
-        };
-        match (*ctx).internal.decode_packet_from_at(
-            exporter_key.into(),
-            data,
-            receipt_time_ns,
-            &mut sink,
-        ) {
-            Ok(records) => records as i32,
-            Err(PacketError::ClockSkewExceeded) => -3,
-            Err(_) => -2,
-        }
+        status((*ctx).internal.decode(data, (*meta).to_core(), &mut sink))
     })
 }
 
@@ -845,12 +679,12 @@ pub unsafe extern "C" fn netflow_analyzer_flush(ctx: *const NetflowAnalyzerConte
 /// `-4` on an internal error.
 ///
 /// This is the deterministic counterpart of the background aging thread for
-/// hosts that feed packets through the `*_at` entry points with their own
+/// hosts that feed packets with their own `NETFLOW_ANALYZER_META_RECEIPT_TIME`
 /// timestamps (for example a capture replay). Use one time domain per context:
-/// either the wall-clock entry points with background aging, or the `*_at`
-/// entry points with this function on a context created with
-/// `manual_aging` set. Mixing them ages state against unrelated clocks. Time
-/// moving backwards never ages state early.
+/// either packets received now with background aging, or timestamped packets
+/// with this function on a context created with `manual_aging` set. Mixing
+/// them ages state against unrelated clocks. Time moving backwards never ages
+/// state early.
 ///
 /// # Safety
 /// `ctx` must be null or a valid context pointer.
@@ -901,13 +735,12 @@ fn purge(context: &NetflowAnalyzerContext, exporter: ExporterKey) -> i32 {
 ///
 /// Purge is **not** atomic against other use of the same key: the caller must
 /// ensure that, while the purge runs, no other call ingests or decodes packets
-/// for `exporter_key`. That covers every `netflow_analyzer_process_packet*` and
-/// `netflow_analyzer_decode_packet*` entry point (the decode variants still
-/// update template and clock state), including the key-`0` functions that map
-/// to the reserved single-exporter key; otherwise state added mid-purge can be
-/// orphaned. Callbacks run with no cache lock held, so calling this from inside
-/// the flow callback does not deadlock; note it re-enters that callback once
-/// per drained flow.
+/// for `exporter_key`. That covers `netflow_analyzer_process`,
+/// `netflow_analyzer_decode`, and `netflow_analyzer_decode_fields` (the decode
+/// functions still update template and clock state); otherwise state added
+/// mid-purge can be orphaned. Callbacks run with no cache lock held, so calling
+/// this from inside the flow callback does not deadlock; note it re-enters that
+/// callback once per drained flow.
 ///
 /// # Safety
 /// `ctx` must be null or a valid context pointer.
@@ -932,8 +765,8 @@ unsafe fn exporter_key_from_bytes(key: *const u8) -> ExporterKey {
     ExporterKey::from_be_bytes(bytes)
 }
 
-/// Like [`netflow_analyzer_purge_exporter`], for a 16-byte exporter key as
-/// accepted by the `_from_addr` entry points.
+/// Like [`netflow_analyzer_purge_exporter`], for a 16-byte big-endian exporter
+/// key as carried by [`NetflowAnalyzerPacketMeta`].
 ///
 /// # Safety
 /// `ctx` must be null or a valid context pointer; `exporter_key` must be null
@@ -948,93 +781,6 @@ pub unsafe extern "C" fn netflow_analyzer_purge_exporter_addr(
             return -1;
         }
         purge(&*ctx, exporter_key_from_bytes(exporter_key))
-    })
-}
-
-/// Like [`netflow_analyzer_process_packet_from_at`], but takes a 16-byte
-/// big-endian exporter key, so a raw IPv6 (or IPv4-mapped) exporter address can
-/// be used without hashing. A 16-byte key whose first 8 bytes are zero is the
-/// same key as the equal 64-bit key. Emitted records carry it split across
-/// `exporter_key_hi` (first 8 bytes) and `exporter_key` (last 8 bytes).
-///
-/// # Safety
-/// As [`netflow_analyzer_process_packet`]; `exporter_key` must point to 16
-/// readable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn netflow_analyzer_process_packet_from_addr_at(
-    ctx: *const NetflowAnalyzerContext,
-    exporter_key: *const u8,
-    packet_bytes: *const u8,
-    length: u32,
-    receipt_time_ns: u64,
-) -> i32 {
-    guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
-        if ctx.is_null()
-            || exporter_key.is_null()
-            || packet_bytes.is_null()
-            || (*ctx).callback.is_none()
-        {
-            return -1;
-        }
-        let Some(data) = packet_slice(packet_bytes, length) else {
-            return -1;
-        };
-        match (*ctx).internal.process_packet_from_at(
-            exporter_key_from_bytes(exporter_key),
-            data,
-            receipt_time_ns,
-        ) {
-            Ok(records) => records as i32,
-            Err(PacketError::ClockSkewExceeded) => -3,
-            Err(_) => -2,
-        }
-    })
-}
-
-/// Like [`netflow_analyzer_decode_packet_from_at`], but takes a 16-byte
-/// big-endian exporter key; see [`netflow_analyzer_process_packet_from_addr_at`].
-///
-/// # Safety
-/// As [`netflow_analyzer_decode_packet`]; `exporter_key` must point to 16
-/// readable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn netflow_analyzer_decode_packet_from_addr_at(
-    ctx: *const NetflowAnalyzerContext,
-    exporter_key: *const u8,
-    packet_bytes: *const u8,
-    length: u32,
-    receipt_time_ns: u64,
-    callback: NetflowAnalyzerRecordCallback,
-    user_data: *mut c_void,
-) -> i32 {
-    guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
-        if ctx.is_null() || exporter_key.is_null() || packet_bytes.is_null() {
-            return -1;
-        }
-        let Some(callback) = callback else {
-            return -1;
-        };
-        let Some(data) = packet_slice(packet_bytes, length) else {
-            return -1;
-        };
-        let mut sink = |exporter: ExporterKey, scope: Scope, fields: &FlowFields| {
-            let record = fields.to_ffi(exporter, scope);
-            callback(
-                scope.observation_domain(),
-                &record as *const NetflowAnalyzerFlowRecord,
-                user_data,
-            );
-        };
-        match (*ctx).internal.decode_packet_from_at(
-            exporter_key_from_bytes(exporter_key),
-            data,
-            receipt_time_ns,
-            &mut sink,
-        ) {
-            Ok(records) => records as i32,
-            Err(PacketError::ClockSkewExceeded) => -3,
-            Err(_) => -2,
-        }
     })
 }
 
@@ -1079,7 +825,7 @@ fn field_to_ffi(field: &Field<'_>) -> NetflowAnalyzerField {
 /// records, NetFlow v5 included, count in `data_records_processed` and options
 /// records in `options_records_processed`, so the return value matches neither
 /// counter, and decoding a packet through several entry points counts its
-/// records again. Added in ABI version 5.
+/// records again. Added in ABI version 6.
 ///
 /// Returns the number of records delivered to `callback`, options records
 /// included (so `0` for a NetFlow v5 packet), `-1` on a null argument or a
@@ -1087,22 +833,18 @@ fn field_to_ffi(field: &Field<'_>) -> NetflowAnalyzerField {
 /// check drops the packet, and `-4` on an internal error.
 ///
 /// # Safety
-/// `ctx` must be null or a valid context pointer; `exporter_key` must be null
-/// or point to 16 readable bytes; `packet_bytes` must be null or point to
-/// `length` readable bytes that are not modified until the call returns,
-/// including from `callback`.
+/// As [`netflow_analyzer_decode`].
 #[no_mangle]
-pub unsafe extern "C" fn netflow_analyzer_decode_fields_from_addr_at(
+pub unsafe extern "C" fn netflow_analyzer_decode_fields(
     ctx: *const NetflowAnalyzerContext,
-    exporter_key: *const u8,
     packet_bytes: *const u8,
     length: u32,
-    receipt_time_ns: u64,
+    meta: *const NetflowAnalyzerPacketMeta,
     callback: NetflowAnalyzerDataRecordCallback,
     user_data: *mut c_void,
 ) -> i32 {
     guard_ffi(NETFLOW_ANALYZER_INTERNAL_ERROR, || unsafe {
-        if ctx.is_null() || exporter_key.is_null() || packet_bytes.is_null() {
+        if ctx.is_null() || packet_bytes.is_null() || meta.is_null() {
             return -1;
         }
         let Some(callback) = callback else {
@@ -1134,16 +876,11 @@ pub unsafe extern "C" fn netflow_analyzer_decode_fields_from_addr_at(
             };
             callback(&ffi_record, user_data);
         };
-        match (*ctx).internal.decode_fields_from_at(
-            exporter_key_from_bytes(exporter_key),
-            data,
-            receipt_time_ns,
-            &mut sink,
-        ) {
-            Ok(records) => records as i32,
-            Err(PacketError::ClockSkewExceeded) => -3,
-            Err(_) => -2,
-        }
+        status(
+            (*ctx)
+                .internal
+                .decode_fields(data, (*meta).to_core(), &mut sink),
+        )
     })
 }
 
@@ -1200,46 +937,20 @@ const _ABI_SIGNATURES: () = {
     ) -> *mut NetflowAnalyzerContext = netflow_analyzer_create;
     let _: unsafe extern "C" fn(*const NetflowAnalyzerContext) -> NetflowAnalyzerStats =
         netflow_analyzer_get_stats;
-    let _: unsafe extern "C" fn(*const NetflowAnalyzerContext, *const u8, u32) -> i32 =
-        netflow_analyzer_process_packet;
-    let _: unsafe extern "C" fn(*const NetflowAnalyzerContext, *const u8, u32, u64) -> i32 =
-        netflow_analyzer_process_packet_at;
-    let _: unsafe extern "C" fn(*const NetflowAnalyzerContext, u64, *const u8, u32) -> i32 =
-        netflow_analyzer_process_packet_from;
-    let _: unsafe extern "C" fn(*const NetflowAnalyzerContext, u64, *const u8, u32, u64) -> i32 =
-        netflow_analyzer_process_packet_from_at;
     let _: unsafe extern "C" fn(
         *const NetflowAnalyzerContext,
         *const u8,
         u32,
-        NetflowAnalyzerRecordCallback,
-        *mut c_void,
-    ) -> i32 = netflow_analyzer_decode_packet;
+        *const NetflowAnalyzerPacketMeta,
+    ) -> i32 = netflow_analyzer_process;
     let _: unsafe extern "C" fn(
         *const NetflowAnalyzerContext,
         *const u8,
         u32,
-        u64,
+        *const NetflowAnalyzerPacketMeta,
         NetflowAnalyzerRecordCallback,
         *mut c_void,
-    ) -> i32 = netflow_analyzer_decode_packet_at;
-    let _: unsafe extern "C" fn(
-        *const NetflowAnalyzerContext,
-        u64,
-        *const u8,
-        u32,
-        NetflowAnalyzerRecordCallback,
-        *mut c_void,
-    ) -> i32 = netflow_analyzer_decode_packet_from;
-    let _: unsafe extern "C" fn(
-        *const NetflowAnalyzerContext,
-        u64,
-        *const u8,
-        u32,
-        u64,
-        NetflowAnalyzerRecordCallback,
-        *mut c_void,
-    ) -> i32 = netflow_analyzer_decode_packet_from_at;
+    ) -> i32 = netflow_analyzer_decode;
     let _: unsafe extern "C" fn(*const NetflowAnalyzerContext) = netflow_analyzer_flush;
     let _: unsafe extern "C" fn(*const NetflowAnalyzerContext, u64) -> i32 =
         netflow_analyzer_age_at;
@@ -1251,28 +962,11 @@ const _ABI_SIGNATURES: () = {
     let _: unsafe extern "C" fn(
         *const NetflowAnalyzerContext,
         *const u8,
-        *const u8,
         u32,
-        u64,
-    ) -> i32 = netflow_analyzer_process_packet_from_addr_at;
-    let _: unsafe extern "C" fn(
-        *const NetflowAnalyzerContext,
-        *const u8,
-        *const u8,
-        u32,
-        u64,
-        NetflowAnalyzerRecordCallback,
-        *mut c_void,
-    ) -> i32 = netflow_analyzer_decode_packet_from_addr_at;
-    let _: unsafe extern "C" fn(
-        *const NetflowAnalyzerContext,
-        *const u8,
-        *const u8,
-        u32,
-        u64,
+        *const NetflowAnalyzerPacketMeta,
         NetflowAnalyzerDataRecordCallback,
         *mut c_void,
-    ) -> i32 = netflow_analyzer_decode_fields_from_addr_at;
+    ) -> i32 = netflow_analyzer_decode_fields;
 };
 
 #[cfg(test)]
@@ -1289,6 +983,26 @@ mod tests {
             if let Some(rec) = record.as_ref() {
                 state.last_proto.store(rec.proto as u32, Ordering::Relaxed);
             }
+        }
+    }
+
+    fn meta(key: u128, receipt_time_ns: Option<u64>) -> NetflowAnalyzerPacketMeta {
+        addr_meta(key.to_be_bytes(), receipt_time_ns)
+    }
+
+    fn addr_meta(
+        exporter_key: [u8; 16],
+        receipt_time_ns: Option<u64>,
+    ) -> NetflowAnalyzerPacketMeta {
+        NetflowAnalyzerPacketMeta {
+            exporter_key,
+            receipt_time_ns: receipt_time_ns.unwrap_or(0),
+            flags: if receipt_time_ns.is_some() {
+                NETFLOW_ANALYZER_META_RECEIPT_TIME
+            } else {
+                0
+            },
+            reserved_u32: 0,
         }
     }
 
@@ -1378,8 +1092,9 @@ mod tests {
 
         let packet = v9_options_packet();
         // Options records are not flows, so nothing is returned or cached.
-        let n =
-            unsafe { netflow_analyzer_process_packet(ctx, packet.as_ptr(), packet.len() as u32) };
+        let n = unsafe {
+            netflow_analyzer_process(ctx, packet.as_ptr(), packet.len() as u32, &meta(0, None))
+        };
         assert_eq!(n, 0);
 
         let stats = unsafe { netflow_analyzer_get_stats(ctx) };
@@ -1454,8 +1169,9 @@ mod tests {
         assert!(!ctx.is_null());
 
         let packet = v9_packet();
-        let n =
-            unsafe { netflow_analyzer_process_packet(ctx, packet.as_ptr(), packet.len() as u32) };
+        let n = unsafe {
+            netflow_analyzer_process(ctx, packet.as_ptr(), packet.len() as u32, &meta(0, None))
+        };
         assert_eq!(n, 1);
 
         let stats = unsafe { netflow_analyzer_get_stats(ctx) };
@@ -1509,7 +1225,12 @@ mod tests {
         let packet = v9_packet();
         unsafe {
             assert_eq!(
-                netflow_analyzer_process_packet_at(ctx, packet.as_ptr(), packet.len() as u32, T),
+                netflow_analyzer_process(
+                    ctx,
+                    packet.as_ptr(),
+                    packet.len() as u32,
+                    &meta(0, Some(T))
+                ),
                 1
             );
             // The default idle timeout is 30 seconds.
@@ -1523,18 +1244,14 @@ mod tests {
     }
 
     /// Decode-only callback: counts per-record emissions and records the domain.
-    extern "C" fn record_cb(
-        observation_domain_id: u32,
-        record: *const NetflowAnalyzerFlowRecord,
-        user_data: *mut c_void,
-    ) {
+    extern "C" fn record_cb(record: *const NetflowAnalyzerFlowRecord, user_data: *mut c_void) {
         unsafe {
             let state = &*(user_data as *const TestState);
             state.count.fetch_add(1, Ordering::Relaxed);
+            let record = record.as_ref().expect("non-null record");
             state
                 .last_proto
-                .store(observation_domain_id, Ordering::Relaxed);
-            assert!(!record.is_null());
+                .store(record.observation_domain, Ordering::Relaxed);
         }
     }
 
@@ -1585,7 +1302,7 @@ mod tests {
     }
 
     #[test]
-    fn process_packet_from_scopes_by_exporter() {
+    fn process_scopes_by_exporter() {
         let keys: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
         let ud = &keys as *const std::sync::Mutex<Vec<u64>> as *mut c_void;
         let ctx = unsafe { netflow_analyzer_create(ptr::null(), Some(exporter_cb), ud) };
@@ -1594,13 +1311,13 @@ mod tests {
         let packet = v9_packet();
         assert_eq!(
             unsafe {
-                netflow_analyzer_process_packet_from(ctx, 1, packet.as_ptr(), packet.len() as u32)
+                netflow_analyzer_process(ctx, packet.as_ptr(), packet.len() as u32, &meta(1, None))
             },
             1
         );
         assert_eq!(
             unsafe {
-                netflow_analyzer_process_packet_from(ctx, 2, packet.as_ptr(), packet.len() as u32)
+                netflow_analyzer_process(ctx, packet.as_ptr(), packet.len() as u32, &meta(2, None))
             },
             1
         );
@@ -1628,11 +1345,11 @@ mod tests {
         for key in [1u64, 2] {
             assert_eq!(
                 unsafe {
-                    netflow_analyzer_process_packet_from(
+                    netflow_analyzer_process(
                         ctx,
-                        key,
                         packet.as_ptr(),
                         packet.len() as u32,
+                        &meta(key.into(), None),
                     )
                 },
                 1
@@ -1658,7 +1375,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_packet_emits_per_record_and_skips_aggregation() {
+    fn decode_emits_per_record_and_skips_aggregation() {
         let state = TestState {
             count: AtomicU32::new(0),
             last_proto: AtomicU32::new(0),
@@ -1668,10 +1385,11 @@ mod tests {
 
         let packet = v9_packet();
         let n = unsafe {
-            netflow_analyzer_decode_packet(
+            netflow_analyzer_decode(
                 ctx,
                 packet.as_ptr(),
                 packet.len() as u32,
+                &meta(0, None),
                 Some(record_cb),
                 ud,
             )
@@ -1688,10 +1406,11 @@ mod tests {
 
         // Null-argument guards.
         let rc = unsafe {
-            netflow_analyzer_decode_packet(
+            netflow_analyzer_decode(
                 ptr::null(),
                 packet.as_ptr(),
                 packet.len() as u32,
+                &meta(0, None),
                 Some(record_cb),
                 ud,
             )
@@ -1700,7 +1419,14 @@ mod tests {
 
         // A null callback is rejected without decoding.
         let rc = unsafe {
-            netflow_analyzer_decode_packet(ctx, packet.as_ptr(), packet.len() as u32, None, ud)
+            netflow_analyzer_decode(
+                ctx,
+                packet.as_ptr(),
+                packet.len() as u32,
+                &meta(0, None),
+                None,
+                ud,
+            )
         };
         assert_eq!(rc, -1);
 
@@ -1717,8 +1443,9 @@ mod tests {
         let ctx = unsafe { netflow_analyzer_create(ptr::null(), Some(count_cb), ud) };
 
         let bogus = [0xFFu8, 0xFF, 0x00, 0x00];
-        let rc =
-            unsafe { netflow_analyzer_process_packet(ctx, bogus.as_ptr(), bogus.len() as u32) };
+        let rc = unsafe {
+            netflow_analyzer_process(ctx, bogus.as_ptr(), bogus.len() as u32, &meta(0, None))
+        };
         assert_eq!(rc, -2);
         let stats = unsafe { netflow_analyzer_get_stats(ctx) };
         assert_eq!(stats.pkts_parsed, 0);
@@ -1751,11 +1478,11 @@ mod tests {
         let export_ns = 1_700_000_000_000_000_000;
 
         let rc = unsafe {
-            netflow_analyzer_process_packet_at(
+            netflow_analyzer_process(
                 ctx,
                 packet.as_ptr(),
                 packet.len() as u32,
-                export_ns + 11,
+                &meta(0, Some(export_ns + 11)),
             )
         };
         assert_eq!(rc, -3);
@@ -1775,7 +1502,7 @@ mod tests {
 
         // Processing with a null context returns the invalid-arguments code.
         let byte = [0u8];
-        let rc = unsafe { netflow_analyzer_process_packet(ptr::null(), byte.as_ptr(), 1) };
+        let rc = unsafe { netflow_analyzer_process(ptr::null(), byte.as_ptr(), 1, &meta(0, None)) };
         assert_eq!(rc, -1);
 
         // Flush and destroy on null are safe no-ops.
@@ -1793,18 +1520,20 @@ mod tests {
         let len = packet.len() as u32;
         unsafe {
             assert_eq!(
-                netflow_analyzer_process_packet(ctx, packet.as_ptr(), len),
+                netflow_analyzer_process(ctx, packet.as_ptr(), len, &meta(0, None)),
                 -1
             );
             assert_eq!(
-                netflow_analyzer_process_packet_from_addr_at(
+                netflow_analyzer_decode(
                     ctx,
-                    [0u8; 16].as_ptr(),
                     packet.as_ptr(),
                     len,
-                    1_700_000_000_000_000_000,
+                    ptr::null(),
+                    Some(record_cb),
+                    ptr::null_mut()
                 ),
-                -1
+                -1,
+                "a null meta is rejected"
             );
             netflow_analyzer_flush(ctx);
             assert_eq!(netflow_analyzer_age_at(ctx, u64::MAX), 0);
@@ -1815,7 +1544,6 @@ mod tests {
     }
 
     extern "C" fn capture_record_cb(
-        _domain: u32,
         record: *const NetflowAnalyzerFlowRecord,
         user_data: *mut c_void,
     ) {
@@ -1885,12 +1613,11 @@ mod tests {
         key[15] = 0x07;
         let mut seen: Vec<CapturedRecord> = Vec::new();
         let decode = |packet: &[u8], seen: &mut Vec<CapturedRecord>| unsafe {
-            netflow_analyzer_decode_fields_from_addr_at(
+            netflow_analyzer_decode_fields(
                 ctx,
-                key.as_ptr(),
                 packet.as_ptr(),
                 packet.len() as u32,
-                1_700_000_000_000_000_000,
+                &addr_meta(key, Some(1_700_000_000_000_000_000)),
                 Some(capture_fields_cb),
                 seen as *mut Vec<CapturedRecord> as *mut c_void,
             )
@@ -1933,12 +1660,11 @@ mod tests {
 
         assert_eq!(
             unsafe {
-                netflow_analyzer_decode_fields_from_addr_at(
+                netflow_analyzer_decode_fields(
                     ctx,
-                    key.as_ptr(),
                     ptr::null(),
                     0,
-                    0,
+                    &addr_meta(key, Some(0)),
                     Some(capture_fields_cb),
                     ptr::null_mut(),
                 )
@@ -1948,12 +1674,11 @@ mod tests {
         let packet = v9_packet();
         assert_eq!(
             unsafe {
-                netflow_analyzer_decode_fields_from_addr_at(
+                netflow_analyzer_decode_fields(
                     ctx,
-                    key.as_ptr(),
                     packet.as_ptr(),
                     i32::MAX as u32 + 1,
-                    0,
+                    &addr_meta(key, Some(0)),
                     Some(capture_fields_cb),
                     ptr::null_mut(),
                 )
@@ -1974,12 +1699,11 @@ mod tests {
         key[15] = 0x07;
         let mut seen: Vec<(u64, u64, u32)> = Vec::new();
         let rc = unsafe {
-            netflow_analyzer_decode_packet_from_addr_at(
+            netflow_analyzer_decode(
                 ctx,
-                key.as_ptr(),
                 packet.as_ptr(),
                 packet.len() as u32,
-                1_700_000_000_000_000_000,
+                &addr_meta(key, Some(1_700_000_000_000_000_000)),
                 Some(capture_record_cb),
                 &mut seen as *mut _ as *mut c_void,
             )
@@ -2142,6 +1866,13 @@ mod tests {
         assert_eq!(offset_of!(NetflowAnalyzerDataRecord, flags), 35);
         assert_eq!(offset_of!(NetflowAnalyzerDataRecord, reserved_u32), 36);
         assert_eq!(offset_of!(NetflowAnalyzerDataRecord, reserved), 40);
+
+        assert_eq!(size_of::<NetflowAnalyzerPacketMeta>(), 32);
+        assert_eq!(align_of::<NetflowAnalyzerPacketMeta>(), 8);
+        assert_eq!(offset_of!(NetflowAnalyzerPacketMeta, exporter_key), 0);
+        assert_eq!(offset_of!(NetflowAnalyzerPacketMeta, receipt_time_ns), 16);
+        assert_eq!(offset_of!(NetflowAnalyzerPacketMeta, flags), 24);
+        assert_eq!(offset_of!(NetflowAnalyzerPacketMeta, reserved_u32), 28);
     }
 
     #[test]
@@ -2184,8 +1915,9 @@ mod tests {
         assert!(!ctx.is_null());
 
         let packet = v9_packet();
-        let rc =
-            unsafe { netflow_analyzer_process_packet(ctx, packet.as_ptr(), packet.len() as u32) };
+        let rc = unsafe {
+            netflow_analyzer_process(ctx, packet.as_ptr(), packet.len() as u32, &meta(0, None))
+        };
         assert_eq!(rc, 1);
 
         unsafe { netflow_analyzer_destroy(ctx) };

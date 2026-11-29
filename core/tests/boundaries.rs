@@ -13,7 +13,7 @@ use common::{
     set_ipfix_total_length, template_record, v9_header, Builder,
 };
 use netflow_analyzer_core::records::FlowFields;
-use netflow_analyzer_core::{FlowContext, PacketError};
+use netflow_analyzer_core::{FlowContext, PacketError, PacketMeta};
 
 /// IPV4_SRC, IPV4_DST, PROTOCOL: a 9-byte record layout.
 const FIELDS: &[(u16, u16)] = &[(8, 4), (12, 4), (4, 1)];
@@ -26,7 +26,9 @@ fn record(src: u32, dst: u32, proto: u8) -> Vec<u8> {
 
 fn decode(ctx: &FlowContext, buf: &[u8]) -> (Result<usize, PacketError>, Vec<FlowFields>) {
     let mut out = Vec::new();
-    let result = ctx.decode_packet(buf, &mut |_, fields| out.push(*fields));
+    let result = ctx.decode(buf, PacketMeta::now(), &mut |_, _, fields| {
+        out.push(*fields)
+    });
     (result, out)
 }
 
@@ -167,7 +169,7 @@ fn every_truncated_header_is_rejected() {
         for len in 0..header_len {
             let ctx = FlowContext::new();
             assert_eq!(
-                ctx.process_packet(&buf[..len]),
+                ctx.process(&buf[..len], PacketMeta::now()),
                 Err(PacketError::InvalidHeader),
                 "{name} header truncated to {len} bytes"
             );
@@ -189,7 +191,7 @@ fn header_only_packets_are_accepted_and_empty() {
     ];
     for (name, buf) in cases {
         let ctx = FlowContext::new();
-        assert_eq!(ctx.process_packet(&buf), Ok(0), "{name}");
+        assert_eq!(ctx.process(&buf, PacketMeta::now()), Ok(0), "{name}");
         let stats = ctx.stats();
         assert_eq!(stats.pkts_parsed, 1, "{name}");
         assert_eq!(stats.malformed_packets, 0, "{name}");
@@ -203,7 +205,7 @@ fn unsupported_versions_are_rejected() {
         buf[0..2].copy_from_slice(&version.to_be_bytes());
         let ctx = FlowContext::new();
         assert_eq!(
-            ctx.process_packet(&buf),
+            ctx.process(&buf, PacketMeta::now()),
             Err(PacketError::InvalidHeader),
             "version {version}"
         );
@@ -272,7 +274,7 @@ fn ipfix_total_length_boundaries() {
         buf[2..4].copy_from_slice(&total_length.to_be_bytes());
         buf.extend_from_slice(extra);
         let ctx = FlowContext::new();
-        assert_eq!(ctx.process_packet(&buf), expected, "{name}");
+        assert_eq!(ctx.process(&buf, PacketMeta::now()), expected, "{name}");
         let errors = expected.is_err() as u64;
         assert_eq!(ctx.stats().pkts_parse_error, errors, "{name}");
     }
@@ -285,7 +287,7 @@ fn ipfix_set_length_below_header_is_inconsistent() {
         buf[18..20].copy_from_slice(&set_len.to_be_bytes());
         let ctx = FlowContext::new();
         assert_eq!(
-            ctx.process_packet(&buf),
+            ctx.process(&buf, PacketMeta::now()),
             Err(PacketError::InconsistentIpfixLength),
             "set length {set_len}"
         );
@@ -370,8 +372,8 @@ fn templates_are_scoped_to_their_observation_domain() {
             &[flowset(0, &template_record(256, fields))],
         )
     };
-    assert_eq!(ctx.process_packet(&define(1, FIELDS)), Ok(0));
-    assert_eq!(ctx.process_packet(&define(2, narrow)), Ok(0));
+    assert_eq!(ctx.process(&define(1, FIELDS), PacketMeta::now()), Ok(0));
+    assert_eq!(ctx.process(&define(2, narrow), PacketMeta::now()), Ok(0));
 
     let data = |header: Vec<u8>, id| packet(header, &[flowset(id, &record(1, 2, 17))]);
     let cases: [(&str, Vec<u8>, usize, u8); 4] = [
@@ -441,7 +443,7 @@ fn rejected_template_sets_flag_the_packet_malformed() {
     ];
     for (name, buf) in cases {
         let ctx = FlowContext::new();
-        assert_eq!(ctx.process_packet(&buf), Ok(0), "{name}");
+        assert_eq!(ctx.process(&buf, PacketMeta::now()), Ok(0), "{name}");
         let stats = ctx.stats();
         assert_eq!(stats.malformed_packets, 1, "{name}");
         assert_eq!(stats.templates_received, 0, "{name}");

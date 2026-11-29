@@ -40,7 +40,7 @@ and concurrency model.
                   +----------------------+----------------------+
                   |                                             |
                   v                                             v
-        [process_packet*]                              [decode_packet*]
+            [process]                                  [decode]
      (Fused Aggregation Path)                         (Decode-Only Path)
                   |                                             |
                   v                                             v
@@ -83,20 +83,20 @@ Options templates configure packet sampling rates (`samplingInterval` IE 34, `sa
 - Flow byte and packet counters are scaled immediately at record decode time before aggregation.
 
 ### 4. Dual Ingestion Pipelines
-- **Fused Aggregation (`process_packet*`)**: Folds decoded flow records into the internal flow table, performing additive stitching for identical keys and updating observation timestamps.
-- **Decode-Only (`decode_packet*`)**: Bypasses the flow cache, invoking a user callback per record for consumers managing their own aggregation pipeline. Decoding is still stateful: template and options-template definitions, exporter clock state, and learned sampling ratios are retained per `(exporter_key, Scope)` across calls. A data packet decodes only on the context, and under the exporter key, that previously received its templates; a fresh context or a different key emits no records for it. Templates expire through `age_at` or the aging worker (`netflow_analyzer_age_at` for a C decode-only context, which starts no worker); call `purge_exporter` when a transport session ends or restarts to drop its templates, clock, and sampling state.
-- **Field-Level Decode (`decode_fields_from_at`, `netflow_analyzer_decode_fields_from_addr_at`)**: Decode-only, like `decode_packet*`, but delivers every NetFlow v9 and IPFIX data record, options records included, with all of its fields as raw bytes, including unknown and enterprise-specific elements that `FlowFields` does not normalize. Each field carries its IANA metadata (name, abstract data type, semantics, units, status) from the `elements` module; NetFlow v9 field types share IANA ids only up to 127 (RFC 7012), so higher v9 field types and v9 scope types carry no metadata. The module is generated from the registry snapshot vendored in `data/iana/` (`make iana-check` / `make iana-update`). NetFlow v5 records have no template and are not delivered. It returns the number of records delivered; statistics are updated as on the other entry points (flow records, NetFlow v5 included, in `data_records_processed`, options records in `options_records_processed`), so the return value matches neither counter.
+- **Fused Aggregation (`process`)**: Folds decoded flow records into the internal flow table, performing additive stitching for identical keys and updating observation timestamps.
+- **Decode-Only (`decode`)**: Bypasses the flow cache, invoking a user callback per record for consumers managing their own aggregation pipeline. Decoding is still stateful: template and options-template definitions, exporter clock state, and learned sampling ratios are retained per `(exporter_key, Scope)` across calls. A data packet decodes only on the context, and under the exporter key, that previously received its templates; a fresh context or a different key emits no records for it. Templates expire through `age_at` or the aging worker (`netflow_analyzer_age_at` for a C decode-only context, which starts no worker); call `purge_exporter` when a transport session ends or restarts to drop its templates, clock, and sampling state.
+- **Field-Level Decode (`decode_fields`, `netflow_analyzer_decode_fields`)**: Decode-only, like `decode`, but delivers every NetFlow v9 and IPFIX data record, options records included, with all of its fields as raw bytes, including unknown and enterprise-specific elements that `FlowFields` does not normalize. Each field carries its IANA metadata (name, abstract data type, semantics, units, status) from the `elements` module; NetFlow v9 field types share IANA ids only up to 127 (RFC 7012), so higher v9 field types and v9 scope types carry no metadata. The module is generated from the registry snapshot vendored in `data/iana/` (`make iana-check` / `make iana-update`). NetFlow v5 records have no template and are not delivered. It returns the number of records delivered; statistics are updated as on the other entry points (flow records, NetFlow v5 included, in `data_records_processed`, options records in `options_records_processed`), so the return value matches neither counter.
 
 ### 5. Concurrent Sharded State and Aging
 - The flow cache and template cache are internally sharded using `DashMap`, so concurrent worker threads update flow records and look up templates through independent shard locks. Template expiry bookkeeping is shared: template definitions and refreshes, capacity reclamation when the template cache is full, and expiry sweeps take one template-cache-wide mutex, regardless of exporter.
 - A background worker thread sweeps the flow cache at configurable intervals (`scan_interval`), evicting idle flows (`idle_timeout`) and rolling over active flows (`active_timeout`). It waits on a condition variable, so `stop_aging` wakes it immediately.
-- Aging and template expiry run on each packet's receipt time in Unix nanoseconds. The wall-clock entry points pair with the background worker; the `*_at` entry points pair with `age_at` (`netflow_analyzer_age_at`, on a C context created with `manual_aging` set), which runs one sweep at a caller-supplied time for deterministic replay and tests. A context should use only one of these two time domains. Elapsed time saturates at zero, so time moving backwards never ages state early.
+- Aging and template expiry run on each packet's receipt time in Unix nanoseconds. Packets received now (`PacketMeta::now`) pair with the background worker; timestamped packets (`PacketMeta::at`, or `NETFLOW_ANALYZER_META_RECEIPT_TIME` in C) pair with `age_at` (`netflow_analyzer_age_at`, on a C context created with `manual_aging` set), which runs one sweep at a caller-supplied time for deterministic replay and tests. A context should use only one of these two time domains. Elapsed time saturates at zero, so time moving backwards never ages state early.
 - All callbacks run outside cache locks to avoid blocking ingestion or causing deadlocks.
 
 ### 6. Threading and Lifecycle Rules
 - **Concurrent ingestion:** `FlowContext` is `Send + Sync` and is meant to be
-  shared via `Arc` across worker threads calling `process_packet*` /
-  `decode_packet*` concurrently.
+  shared via `Arc` across worker threads calling `process` / `decode`
+  concurrently.
 - **Single controlling thread:** lifecycle transitions — `start_aging`,
   `stop_aging`, `netflow_analyzer_create`, and `netflow_analyzer_destroy` — must
   be driven by one controlling thread. Calling `stop_aging` or initiating

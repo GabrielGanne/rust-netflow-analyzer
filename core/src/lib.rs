@@ -16,14 +16,14 @@
 //! ## Quick Start
 //!
 //! ```rust
-//! use netflow_analyzer_core::FlowContext;
+//! use netflow_analyzer_core::{FlowContext, PacketMeta};
 //!
 //! let ctx = FlowContext::new();
 //!
 //! // Fused decode + aggregation path
 //! let packet: &[u8] = &[]; // Raw NetFlow or IPFIX packet bytes
 //! if !packet.is_empty() {
-//!     let count = ctx.process_packet(packet).unwrap();
+//!     let count = ctx.process(packet, PacketMeta::now()).unwrap();
 //!     println!("Decoded and cached {count} records");
 //! }
 //!
@@ -37,13 +37,13 @@
 //! To bypass cache aggregation and receive decoded records directly:
 //!
 //! ```rust
-//! use netflow_analyzer_core::FlowContext;
+//! use netflow_analyzer_core::{FlowContext, PacketMeta};
 //!
 //! let ctx = FlowContext::new();
 //! let packet: &[u8] = &[];
 //! if !packet.is_empty() {
-//!     ctx.decode_packet(packet, &mut |domain_id, fields| {
-//!         println!("Observed domain {domain_id}, bytes: {}", fields.bytes);
+//!     ctx.decode(packet, PacketMeta::now(), &mut |_exporter, scope, fields| {
+//!         println!("Observed {scope:?}, bytes: {}", fields.bytes);
 //!     }).unwrap();
 //! }
 //! ```
@@ -234,24 +234,68 @@ impl Default for EngineConfig {
     }
 }
 
+/// Per-packet inputs of [`FlowContext::process`], [`FlowContext::decode`], and
+/// [`FlowContext::decode_fields`].
+///
+/// Built with [`Self::now`] or [`Self::at`], optionally refined with
+/// [`Self::exporter`], so the receipt-time source is always explicit at the
+/// call site.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketMeta {
+    /// Exporter/transport session the packet belongs to; [`SINGLE_EXPORTER`]
+    /// unless set with [`Self::exporter`].
+    pub exporter: ExporterKey,
+    /// Unix-nanosecond receipt timestamp, or `None` for the wall clock at
+    /// decode time. Capture readers should pass the packet's capture timestamp.
+    pub receipt_time_ns: Option<u64>,
+}
+
+impl PacketMeta {
+    /// Single exporter, received now (wall clock read at decode time).
+    pub const fn now() -> Self {
+        Self {
+            exporter: SINGLE_EXPORTER,
+            receipt_time_ns: None,
+        }
+    }
+
+    /// Single exporter, received at `receipt_time_ns` Unix nanoseconds.
+    pub const fn at(receipt_time_ns: u64) -> Self {
+        Self {
+            exporter: SINGLE_EXPORTER,
+            receipt_time_ns: Some(receipt_time_ns),
+        }
+    }
+
+    /// Attributes the packet to `exporter`.
+    pub const fn exporter(self, exporter: ExporterKey) -> Self {
+        Self { exporter, ..self }
+    }
+
+    fn receipt_time_ns(&self) -> u64 {
+        self.receipt_time_ns.unwrap_or_else(now_unix_ns)
+    }
+}
+
 /// The core ingestion and state-tracking engine.
 ///
 /// A single `FlowContext` is shared (via `Arc`) across all worker threads. Its
-/// caches are internally sharded, so concurrent `process_packet` calls update
+/// caches are internally sharded, so concurrent [`Self::process`] calls update
 /// flow records without a cache-wide lock. Template definitions, template
 /// capacity reclamation, and template expiry sweeps share one
 /// template-cache-wide mutex across all exporters.
 ///
 /// # Time domains
 ///
-/// Flow aging and template expiry run on the receipt time of each packet. The
-/// entry points without an `_at` suffix, and the background worker started by
-/// [`Self::start_aging`], read the wall clock. The `_at` entry points use the
-/// caller's timestamp instead, which lets a capture replay or a test age state
-/// deterministically through [`Self::age_at`].
+/// Flow aging and template expiry run on the receipt time of each packet. A
+/// [`PacketMeta::now`] packet, and the background worker started by
+/// [`Self::start_aging`], read the wall clock. A [`PacketMeta::at`] packet
+/// uses the caller's timestamp instead, which lets a capture replay or a test
+/// age state deterministically through [`Self::age_at`].
 ///
-/// Use **one** time domain per context: either the wall-clock entry points with
-/// [`Self::start_aging`], or the `_at` entry points with [`Self::age_at`].
+/// Use **one** time domain per context: either [`PacketMeta::now`] with
+/// [`Self::start_aging`], or [`PacketMeta::at`] with [`Self::age_at`].
 /// Mixing them, for example feeding capture timestamps while the background
 /// worker sweeps at wall-clock time, ages flows and templates against
 /// unrelated clocks. Time moving backwards never ages state early: elapsed
@@ -294,57 +338,27 @@ impl FlowContext {
         }
     }
 
-    /// Decodes a single exported datagram, updating template and flow state.
+    /// Fused decode + aggregate: decodes one exported datagram and folds its
+    /// flow records into the cache, updating template, clock, and sampling
+    /// state.
     ///
-    /// Returns the number of data records successfully folded into the cache.
-    /// The input is borrowed and never copied: parsing operates directly on the
-    /// caller's buffer.
-    pub fn process_packet(&self, raw_bytes: &[u8]) -> Result<usize, PacketError> {
-        self.process_packet_at(raw_bytes, now_unix_ns())
-    }
-
-    /// Like [`Self::process_packet`], with an explicit Unix-nanosecond receipt
-    /// timestamp. Capture readers should pass the packet's capture timestamp.
-    ///
-    /// The timestamp also drives flow aging and template expiry; see the
-    /// [time domains](Self#time-domains) note before combining it with
+    /// `meta.exporter` scopes all template, clock, and flow state and is
+    /// stamped onto every emitted record, so one [`FlowContext`] can serve many
+    /// exporters without their state colliding. See `docs/exporter-identity.md`
+    /// for the caller contract governing how keys must be allocated and never
+    /// reused. The receipt time also drives flow aging and template expiry; see
+    /// the [time domains](Self#time-domains) note before combining it with
     /// [`Self::start_aging`].
     ///
-    /// This is the fused decode + aggregate entry point for the reserved
-    /// single-exporter key. It is a thin wrapper over
-    /// [`Self::process_packet_from_at`].
-    pub fn process_packet_at(
-        &self,
-        raw_bytes: &[u8],
-        receipt_time_ns: u64,
-    ) -> Result<usize, PacketError> {
-        self.process_packet_from_at(SINGLE_EXPORTER, raw_bytes, receipt_time_ns)
-    }
-
-    /// Fused decode + aggregate for a specific exporter/transport session.
-    ///
-    /// `exporter` scopes all template, clock, and flow state and is stamped onto
-    /// every emitted record, so one [`FlowContext`] can serve many exporters
-    /// without their state colliding. See `docs/exporter-identity.md` for the
-    /// caller contract governing how keys must be allocated and never reused.
-    pub fn process_packet_from(
-        &self,
-        exporter: ExporterKey,
-        raw_bytes: &[u8],
-    ) -> Result<usize, PacketError> {
-        self.process_packet_from_at(exporter, raw_bytes, now_unix_ns())
-    }
-
-    /// Like [`Self::process_packet_from`], with an explicit Unix-nanosecond
-    /// receipt timestamp.
-    pub fn process_packet_from_at(
-        &self,
-        exporter: ExporterKey,
-        raw_bytes: &[u8],
-        receipt_time_ns: u64,
-    ) -> Result<usize, PacketError> {
+    /// Returns the number of flow records decoded. A record the flow cache
+    /// rejects at its `max_flows` cap is still counted: it is not cached and
+    /// increments `flows_dropped` in [`Self::stats`] instead.
+    /// The input is borrowed and never copied: parsing operates directly on the
+    /// caller's buffer.
+    pub fn process(&self, raw_bytes: &[u8], meta: PacketMeta) -> Result<usize, PacketError> {
+        let receipt_time_ns = meta.receipt_time_ns();
         self.decode_at(
-            exporter,
+            meta.exporter,
             raw_bytes,
             receipt_time_ns,
             &mut |exporter, scope, fields, ratio| {
@@ -361,99 +375,25 @@ impl FlowContext {
         )
     }
 
-    /// Decode-only counterpart of [`Self::process_packet`]: parses a datagram and
-    /// emits each decoded data record through `sink` **without** touching the flow
-    /// cache. Template, options-template, clock, and sampling state is still
-    /// updated and retained per exporter (it is required to decode later
-    /// packets), but no flow aggregation, timeouts, or eviction take place.
-    ///
-    /// The receipt timestamp defaults to the current wall clock. Use
-    /// [`Self::decode_packet_at`] to supply a capture timestamp explicitly.
-    ///
-    /// This is a **lossy legacy sink**: it reports only the observation domain
-    /// (`0` for NetFlow v5) and cannot distinguish protocol-tagged scopes or
-    /// exporters. Use [`Self::decode_packet_scoped`] to receive the full
-    /// `(ExporterKey, Scope)` identity.
-    pub fn decode_packet(
+    /// Decode-only counterpart of [`Self::process`]: parses a datagram and
+    /// emits each decoded flow record through `sink` as `(exporter_key, scope,
+    /// &FlowFields)` **without** touching the flow cache, so it can drive an
+    /// external aggregator. Template, options-template, clock, and sampling
+    /// state is still updated and retained per exporter (it is required to
+    /// decode later packets), but no flow aggregation, timeouts, or eviction
+    /// take place. Byte and packet counters are scaled by the sampling ratio.
+    /// Options data records are counted but not emitted, mirroring the fused
+    /// path.
+    pub fn decode(
         &self,
         raw_bytes: &[u8],
-        sink: &mut dyn FnMut(u32, &FlowFields),
-    ) -> Result<usize, PacketError> {
-        let receipt_time_ns = now_unix_ns();
-        self.decode_packet_at(raw_bytes, receipt_time_ns, sink)
-    }
-
-    /// Decode-only entry point with an explicit Unix-nanosecond receipt timestamp.
-    ///
-    /// Each decoded data record is delivered to `sink` as `(observation_domain_id,
-    /// &FlowFields)`. NetFlow v5 records report domain `0`. Options data records
-    /// are counted but not emitted, mirroring the fused path. The flow cache is
-    /// never consulted or mutated, so this can drive an external aggregator.
-    ///
-    /// See [`Self::decode_packet`] for the lossy-domain caveat.
-    pub fn decode_packet_at(
-        &self,
-        raw_bytes: &[u8],
-        receipt_time_ns: u64,
-        sink: &mut dyn FnMut(u32, &FlowFields),
-    ) -> Result<usize, PacketError> {
-        self.decode_packet_from_at(
-            SINGLE_EXPORTER,
-            raw_bytes,
-            receipt_time_ns,
-            &mut |_exporter, scope, fields| sink(scope.observation_domain(), fields),
-        )
-    }
-
-    /// Scope-aware decode-only entry point for the reserved single-exporter key:
-    /// like [`Self::decode_packet`], but each record is delivered as
-    /// `(exporter_key, scope, &FlowFields)` so a consumer can attribute it to its
-    /// exporter, protocol, and domain. Thin wrapper over
-    /// [`Self::decode_packet_from`].
-    pub fn decode_packet_scoped(
-        &self,
-        raw_bytes: &[u8],
-        sink: &mut dyn FnMut(ExporterKey, Scope, &FlowFields),
-    ) -> Result<usize, PacketError> {
-        self.decode_packet_from(SINGLE_EXPORTER, raw_bytes, sink)
-    }
-
-    /// Scope-aware decode-only entry point with an explicit receipt timestamp.
-    /// See [`Self::decode_packet_scoped`].
-    pub fn decode_packet_scoped_at(
-        &self,
-        raw_bytes: &[u8],
-        receipt_time_ns: u64,
-        sink: &mut dyn FnMut(ExporterKey, Scope, &FlowFields),
-    ) -> Result<usize, PacketError> {
-        self.decode_packet_from_at(SINGLE_EXPORTER, raw_bytes, receipt_time_ns, sink)
-    }
-
-    /// Decode-only entry point for a specific exporter/transport session. Each
-    /// record is delivered as `(exporter_key, scope, &FlowFields)` without
-    /// touching the flow cache. See [`Self::process_packet_from`] for the
-    /// exporter-key contract.
-    pub fn decode_packet_from(
-        &self,
-        exporter: ExporterKey,
-        raw_bytes: &[u8],
-        sink: &mut dyn FnMut(ExporterKey, Scope, &FlowFields),
-    ) -> Result<usize, PacketError> {
-        self.decode_packet_from_at(exporter, raw_bytes, now_unix_ns(), sink)
-    }
-
-    /// Like [`Self::decode_packet_from`], with an explicit receipt timestamp.
-    pub fn decode_packet_from_at(
-        &self,
-        exporter: ExporterKey,
-        raw_bytes: &[u8],
-        receipt_time_ns: u64,
+        meta: PacketMeta,
         sink: &mut dyn FnMut(ExporterKey, Scope, &FlowFields),
     ) -> Result<usize, PacketError> {
         self.decode_at(
-            exporter,
+            meta.exporter,
             raw_bytes,
-            receipt_time_ns,
+            meta.receipt_time_ns(),
             &mut |exporter, scope, fields, ratio| {
                 let mut fields = *fields;
                 fields.bytes = ratio.expand(fields.bytes);
@@ -470,10 +410,10 @@ impl FlowContext {
     /// enterprise-specific elements. NetFlow v5 records have no template and
     /// are not delivered.
     ///
-    /// Like [`Self::decode_packet_from_at`], template, clock, and sampling
-    /// state is updated and the flow cache is never touched. Values are raw
-    /// exporter bytes: sampling is not applied. Returns the number of records
-    /// delivered to `sink`, options records included.
+    /// Like [`Self::decode`], template, clock, and sampling state is updated
+    /// and the flow cache is never touched. Values are raw exporter bytes:
+    /// sampling is not applied. Returns the number of records delivered to
+    /// `sink`, options records included.
     ///
     /// Statistics are updated as on the other entry points: flow records,
     /// NetFlow v5 included, count in [`NetflowAnalyzerStats`]
@@ -481,18 +421,17 @@ impl FlowContext {
     /// `options_records_processed`. The return value therefore matches
     /// neither counter, and decoding the same packet through several entry
     /// points counts its records again.
-    pub fn decode_fields_from_at(
+    pub fn decode_fields(
         &self,
-        exporter: ExporterKey,
         raw_bytes: &[u8],
-        receipt_time_ns: u64,
+        meta: PacketMeta,
         sink: &mut dyn FnMut(ExporterKey, Scope, &DataRecord<'_>),
     ) -> Result<usize, PacketError> {
         let mut delivered = 0usize;
         self.decode_at(
-            exporter,
+            meta.exporter,
             raw_bytes,
-            receipt_time_ns,
+            meta.receipt_time_ns(),
             &mut |_, _, _, _| {},
             &mut |exporter, scope, record| {
                 delivered += 1;
@@ -992,7 +931,7 @@ impl FlowContext {
     /// flows are rolled over; both events are delivered through `on_emit`.
     ///
     /// The worker sweeps every `scan_interval` at wall-clock time. Contexts fed
-    /// through the `_at` entry points should call [`Self::age_at`] instead (see
+    /// [`PacketMeta::at`] timestamps should call [`Self::age_at`] instead (see
     /// the [time domains](Self#time-domains) note).
     ///
     /// Calling this again first stops any previously running aging thread.
@@ -1070,7 +1009,7 @@ impl FlowContext {
     /// as one background sweep would, and drops templates expired by `now_ns`.
     ///
     /// This is the deterministic counterpart of [`Self::start_aging`] for
-    /// contexts fed through the `_at` entry points, such as capture replay.
+    /// contexts fed [`PacketMeta::at`] timestamps, such as capture replay.
     /// `on_emit` runs with no cache lock held. Returns the number of records
     /// emitted.
     pub fn age_at<F>(&self, now_ns: u64, on_emit: F) -> usize
@@ -1124,10 +1063,10 @@ impl FlowContext {
     ///
     /// Purge is **not** atomic against other cache access for `exporter`. While
     /// it runs, the caller must ensure nothing else ingests or decodes packets
-    /// for this key — this covers `process_packet[_from][_at]`, the decode-only
-    /// `decode_packet*` entry points (which still update template and clock
-    /// state), and the key-`0` convenience wrappers — whether from another
-    /// thread or re-entrantly from within `on_emit`. The flow cache is drained
+    /// for this key — this covers [`Self::process`] and the decode-only
+    /// [`Self::decode`] and [`Self::decode_fields`] (which still update
+    /// template and clock state) — whether from another thread or
+    /// re-entrantly from within `on_emit`. The flow cache is drained
     /// *before* the templates and clock state are dropped, so state added for
     /// this key mid-purge can be left behind inconsistently (a flow with no
     /// matching template, say) and could contaminate a reused session. This is
