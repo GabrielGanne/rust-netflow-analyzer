@@ -65,7 +65,7 @@ record:
 - Hostile senders can flood NetFlow v9 or IPFIX Template Sets or Options Template Sets
   with oscillating or randomized template IDs.
 - The engine caps template storage at `max_templates` (default: 65,536). Exceeding
-  the cap rejects further template definitions, protecting heap memory, but prevents
+  the cap rejects further template definitions (counted in `templates_dropped`), protecting heap memory, but prevents
   subsequent legitimate templates from being registered until the exporter state is purged.
 - Templates expire 30 minutes after their last definition; lookup, capacity
   admission, and the aging worker reclaim expired entries. Exporters must resend
@@ -208,6 +208,7 @@ Continually monitor engine telemetry by sampling `FlowContext::stats()`:
 | `flows_dropped` | 0 | Any rate increase (`rate > 0`) | `max_flows` cap reached. Unique flow arrival exceeds cache capacity; legitimate flows are being dropped. Increase `max_flows`, shorten `idle_timeout`, or filter noise. |
 | `active_flows` (gauge via `ctx.active_flows()`) | Steady, well below `max_flows` | > 85% of `max_flows` | Approaching capacity. Early warning for flow cache exhaustion. |
 | `active_templates` (gauge via `ctx.active_templates()`) | Steady | > 85% of `max_templates` | Approaching template capacity. Check for template ID flooding. |
+| `templates_dropped` | 0 | Any rate increase (`rate > 0`) | `max_templates` cap reached. New template definitions are rejected and their data sets stay undecodable. Check for template ID flooding, raise `max_templates`, or purge retired exporters. |
 | `templates_received` / `options_templates_received` | Monotonically slow growth | Rapid spike | Potential template or options flooding attack or rapid redefinition churn. |
 | `clock_dropped_packets` | 0 | Sudden spike | Exporter export-time header exceeds `max_skew`, indicating NTP failure, desynchronized device, or header timestamp tampering. (Note: validates packet headers only, not internal record timestamps). |
 | `clock_fallback_packets` | 0 | Sudden spike | Exporter clocks drifted beyond threshold; timestamps were rebased to local receipt time. |

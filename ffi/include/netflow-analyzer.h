@@ -483,12 +483,19 @@ typedef struct {
      */
     uint64_t options_records_processed;
     /**
+     * Template and options template definitions rejected because the
+     * template cache already held `max_templates` live templates. A rejected
+     * template stays unknown, so its data sets cannot be decoded. Added in
+     * ABI version 6 (took the first reserved slot).
+     */
+    uint64_t templates_dropped;
+    /**
      * Reserved for future counters. Always zero today; kept so fields can be
      * added within this space without changing the struct size or ABI. Which
      * slots carry meaning is tied to the C ABI version reported by the FFI
      * `netflow_analyzer_abi_version` function.
      */
-    uint64_t reserved[6];
+    uint64_t reserved[5];
 } NetflowAnalyzerStats;
 
 /**

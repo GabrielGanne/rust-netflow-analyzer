@@ -165,6 +165,11 @@ fn template_cap_bounds_growth_under_flood() {
         CAP,
         "template cache never exceeds the hard cap"
     );
+    assert_eq!(
+        ctx.stats().templates_dropped,
+        (FLOOD - CAP) as u64,
+        "every definition past the cap is counted"
+    );
 }
 
 #[test]

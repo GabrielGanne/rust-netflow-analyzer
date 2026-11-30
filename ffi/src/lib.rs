@@ -542,7 +542,8 @@ fn zeroed_stats() -> NetflowAnalyzerStats {
         active_flows: 0,
         options_templates_received: 0,
         options_records_processed: 0,
-        reserved: [0; 6],
+        templates_dropped: 0,
+        reserved: [0; 5],
     }
 }
 
@@ -1794,7 +1795,8 @@ mod tests {
             offset_of!(NetflowAnalyzerStats, options_records_processed),
             88
         );
-        assert_eq!(offset_of!(NetflowAnalyzerStats, reserved), 96);
+        assert_eq!(offset_of!(NetflowAnalyzerStats, templates_dropped), 96);
+        assert_eq!(offset_of!(NetflowAnalyzerStats, reserved), 104);
 
         assert_eq!(size_of::<NetflowAnalyzerFlowRecord>(), 216);
         assert_eq!(align_of::<NetflowAnalyzerFlowRecord>(), 8);
@@ -1888,7 +1890,7 @@ mod tests {
         let ud = &state as *const TestState as *mut c_void;
         let ctx = unsafe { netflow_analyzer_create(ptr::null(), Some(count_cb), ud) };
         let stats = unsafe { netflow_analyzer_get_stats(ctx) };
-        assert_eq!(stats.reserved, [0u64; 6]);
+        assert_eq!(stats.reserved, [0u64; 5]);
         unsafe { netflow_analyzer_destroy(ctx) };
     }
 

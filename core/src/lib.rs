@@ -596,8 +596,7 @@ impl FlowContext {
                             self.counters
                                 .templates_received
                                 .fetch_add(1, Ordering::Relaxed);
-                            self.templates
-                                .insert(exporter, scope, template, receipt_time_ns);
+                            self.store_template(exporter, scope, template, receipt_time_ns);
                         }
                     }
                     Err(_) => {
@@ -790,7 +789,23 @@ impl FlowContext {
             self.counters
                 .options_templates_received
                 .fetch_add(1, Ordering::Relaxed);
-            self.templates.insert(exporter, scope, template, now_ns);
+            self.store_template(exporter, scope, template, now_ns);
+        }
+    }
+
+    /// Stores a template definition, counting it as dropped when the template
+    /// cache is full.
+    fn store_template(
+        &self,
+        exporter: ExporterKey,
+        scope: Scope,
+        template: parser::TemplateRecord,
+        now_ns: u64,
+    ) {
+        if !self.templates.insert(exporter, scope, template, now_ns) {
+            self.counters
+                .templates_dropped
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 

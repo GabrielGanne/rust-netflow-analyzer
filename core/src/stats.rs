@@ -27,6 +27,9 @@ pub(crate) struct InternalCounters {
     pub(crate) clock_dropped_packets: AtomicU64,
     pub(crate) clock_fallback_packets: AtomicU64,
     pub(crate) templates_received: AtomicU64,
+    /// Template and options template definitions rejected because the
+    /// template cache was full of live templates.
+    pub(crate) templates_dropped: AtomicU64,
     /// Options templates decoded and stored (NetFlow v9 set id 1, IPFIX set id 3).
     pub(crate) options_templates_received: AtomicU64,
     pub(crate) data_records_processed: AtomicU64,
@@ -77,11 +80,16 @@ pub struct NetflowAnalyzerStats {
     /// packet-sampling configuration) rather than observed flows, so they are
     /// counted here instead of in `data_records_processed`.
     pub options_records_processed: u64,
+    /// Template and options template definitions rejected because the
+    /// template cache already held `max_templates` live templates. A rejected
+    /// template stays unknown, so its data sets cannot be decoded. Added in
+    /// ABI version 6.
+    pub templates_dropped: u64,
     /// Reserved for future counters. Always zero today; kept so fields can be
     /// added within this space without changing the struct size or ABI. Which
     /// slots carry meaning is tied to the C ABI version reported by the FFI
     /// `netflow_analyzer_abi_version` function.
-    pub reserved: [u64; 6],
+    pub reserved: [u64; 5],
 }
 
 impl InternalCounters {
@@ -101,7 +109,8 @@ impl InternalCounters {
             active_flows,
             options_templates_received: self.options_templates_received.load(Ordering::Relaxed),
             options_records_processed: self.options_records_processed.load(Ordering::Relaxed),
-            reserved: [0; 6],
+            templates_dropped: self.templates_dropped.load(Ordering::Relaxed),
+            reserved: [0; 5],
         }
     }
 }
