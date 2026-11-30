@@ -194,7 +194,7 @@ pub struct NetflowAnalyzerDataRecord {
     /// Reserved for future fields. Always zero today.
     pub reserved_u32: u32,
     /// Reserved for future fields. Always zero today.
-    pub reserved: [u64; 4],
+    pub reserved: [u64; 3],
 }
 
 /// C-compatible callback invoked once per data record by
@@ -213,6 +213,10 @@ pub struct NetflowAnalyzerDataRecord {
 ///   `netflow_analyzer_destroy`, and return promptly without blocking.
 pub type NetflowAnalyzerDataRecordCallback =
     Option<extern "C" fn(record: *const NetflowAnalyzerDataRecord, user_data: *mut c_void)>;
+
+/// Places the 64-byte record delivered to the callback in a single cache line.
+#[repr(C, align(64))]
+struct CacheLineAligned<T>(T);
 
 /// Per-packet inputs of `netflow_analyzer_process`, `netflow_analyzer_decode`,
 /// and `netflow_analyzer_decode_fields`, mirroring the Rust `PacketMeta`.
@@ -859,7 +863,7 @@ pub unsafe extern "C" fn netflow_analyzer_decode_fields(
             fields.clear();
             fields.reserve(record.field_count());
             record.for_each_field(|field| fields.push(field_to_ffi(field)));
-            let ffi_record = NetflowAnalyzerDataRecord {
+            let ffi_record = CacheLineAligned(NetflowAnalyzerDataRecord {
                 fields: fields.as_ptr(),
                 field_count: fields.len() as u32,
                 observation_domain: scope.observation_domain(),
@@ -873,9 +877,9 @@ pub unsafe extern "C" fn netflow_analyzer_decode_fields(
                     0
                 },
                 reserved_u32: 0,
-                reserved: [0; 4],
-            };
-            callback(&ffi_record, user_data);
+                reserved: [0; 3],
+            });
+            callback(&ffi_record.0, user_data);
         };
         status(
             (*ctx)
@@ -1564,6 +1568,7 @@ mod tests {
     ) {
         unsafe {
             let out = &mut *(user_data as *mut Vec<CapturedRecord>);
+            assert_eq!(record as usize % 64, 0);
             let rec = &*record;
             let fields = std::slice::from_raw_parts(rec.fields, rec.field_count as usize)
                 .iter()
@@ -1853,7 +1858,7 @@ mod tests {
         assert_eq!(offset_of!(NetflowAnalyzerField, semantics), 34);
         assert_eq!(offset_of!(NetflowAnalyzerField, reserved), 35);
 
-        assert_eq!(size_of::<NetflowAnalyzerDataRecord>(), 72);
+        assert_eq!(size_of::<NetflowAnalyzerDataRecord>(), 64);
         assert_eq!(align_of::<NetflowAnalyzerDataRecord>(), 8);
         assert_eq!(offset_of!(NetflowAnalyzerDataRecord, fields), 0);
         assert_eq!(offset_of!(NetflowAnalyzerDataRecord, field_count), 8);

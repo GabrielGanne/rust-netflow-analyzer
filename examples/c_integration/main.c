@@ -90,6 +90,7 @@ static NetflowAnalyzerPacketMeta received_at(uint64_t receipt_time_ns) {
 static void on_data_record(const NetflowAnalyzerDataRecord *rec, void *user_data) {
     unsigned *count = (unsigned *)user_data;
     (*count)++;
+    CHECK((uintptr_t)rec % 64 == 0);
     CHECK(rec->template_id == 256 && rec->flags == 0);
     CHECK(rec->observation_domain == 42 && rec->scope_protocol == NETFLOW_ANALYZER_SCOPE_V9);
     CHECK(rec->field_count == 7);

@@ -112,8 +112,8 @@ static_assert(offsetof(NetflowAnalyzerField, data_type) == 33, "Field layout cha
 static_assert(offsetof(NetflowAnalyzerField, semantics) == 34, "Field layout changed");
 static_assert(offsetof(NetflowAnalyzerField, reserved) == 35, "Field reserved tail moved");
 
-/* NetflowAnalyzerDataRecord: field array, counts, exporter key, ids, [u64;4]. */
-static_assert(sizeof(NetflowAnalyzerDataRecord) == 72, "DataRecord size changed (ABI break)");
+/* NetflowAnalyzerDataRecord: field array, counts, exporter key, ids, [u64;3]. */
+static_assert(sizeof(NetflowAnalyzerDataRecord) == 64, "DataRecord size changed (ABI break)");
 static_assert(NFA_ALIGNOF(NetflowAnalyzerDataRecord) == 8, "DataRecord alignment changed (ABI break)");
 static_assert(offsetof(NetflowAnalyzerDataRecord, fields) == 0, "DataRecord layout changed");
 static_assert(offsetof(NetflowAnalyzerDataRecord, field_count) == 8, "DataRecord layout changed");

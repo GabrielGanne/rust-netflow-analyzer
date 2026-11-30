@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `NetflowAnalyzerDataRecord` shrinks from 72 to 64 bytes, one cache line: its `reserved` tail is now `[u64; 3]`. The change stays within the still-unreleased ABI version 6.
 - `NetflowAnalyzerStats::templates_dropped` counts template and options template definitions rejected because the template cache already holds `max_templates` live templates. It takes the first `reserved` slot of the C struct within the still-unreleased ABI version 6.
 - `elements` module generated from the vendored IANA IPFIX registries (`data/iana/`): an `elements::*` constant per Information Element and `elements::lookup` for its name, abstract data type, semantics, units, and status. `make iana-check` compares the snapshot with iana.org; `make iana-update` refreshes it and regenerates the table.
 - Field-level decode-only path exposing every field of NetFlow v9 and IPFIX data and options records, including unknown and enterprise-specific elements, with their IANA metadata (for NetFlow v9, only field types 1-127, which RFC 7012 keeps compatible with IANA): `FlowContext::decode_fields` (`DataRecord`, `Field`) and `netflow_analyzer_decode_fields` (`NetflowAnalyzerDataRecord`, `NetflowAnalyzerField`). Both return the number of records delivered, options records included; statistics are updated as on the other decode entry points, so options records count in `options_records_processed` and NetFlow v5 records, which are not delivered, still count in `data_records_processed`.
