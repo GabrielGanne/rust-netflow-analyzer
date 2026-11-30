@@ -195,7 +195,12 @@ impl TemplateCache {
 
     fn sweep_if_expired(&self, now_ns: u64) {
         let mut next = self.next_expiry.lock().unwrap_or_else(|e| e.into_inner());
-        if next.is_none_or(|expiry| expiry <= now_ns) {
+        let due = match *next {
+            Some(expiry) => expiry <= now_ns,
+            // A concurrent insert can publish a template before noting its expiry.
+            None => self.count.load(Ordering::Relaxed) > 0,
+        };
+        if due {
             self.sweep_expired_at(now_ns, &mut next);
         }
     }
@@ -229,8 +234,11 @@ impl TemplateCache {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.sweep_expired(self.latest());
-        self.map.len()
+        if self.count.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        self.sweep_due(self.latest());
+        self.count.load(Ordering::Relaxed)
     }
 
     #[allow(dead_code)]
@@ -826,6 +834,19 @@ mod tests {
     }
 
     #[test]
+    fn len_excludes_templates_expired_since_the_latest_time_seen() {
+        let cache = TemplateCache::with_lifetime(2, Duration::from_secs(60));
+        let scope = Scope::V9Domain(1);
+        assert!(cache.insert(1, scope, sample_template(256), T0));
+        assert!(cache.insert(1, scope, sample_template(257), T0 + 30 * SECOND));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(1, scope, 258, T0 + 60 * SECOND).is_none());
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(1, scope, 258, T0 + 90 * SECOND).is_none());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
     fn capacity_admission_sweeps_expired_templates() {
         let cache = TemplateCache::with_lifetime(1, Duration::from_secs(60));
         let scope = Scope::IpfixDomain(1);
@@ -835,6 +856,25 @@ mod tests {
         let later = T0 + 61 * SECOND;
         assert!(cache.insert(2, scope, sample_template(257), later));
         assert!(cache.get(1, scope, 256, later).is_none());
+        assert!(cache.get(2, scope, 257, later).is_some());
+        assert_eq!(cache.count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn capacity_admission_sweeps_when_no_expiry_is_recorded_yet() {
+        let cache = TemplateCache::with_lifetime(1, Duration::from_secs(60));
+        let scope = Scope::IpfixDomain(1);
+        assert!(cache.reserve_slot());
+        cache.map.insert(
+            (1, scope, 256),
+            CachedTemplate {
+                record: Arc::new(sample_template(256)),
+                defined_at_ns: T0,
+            },
+        );
+
+        let later = T0 + 61 * SECOND;
+        assert!(cache.insert(2, scope, sample_template(257), later));
         assert!(cache.get(2, scope, 257, later).is_some());
         assert_eq!(cache.count.load(Ordering::Relaxed), 1);
     }
