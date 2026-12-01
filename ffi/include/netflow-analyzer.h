@@ -490,12 +490,20 @@ typedef struct {
      */
     uint64_t templates_dropped;
     /**
+     * NetFlow v9 and IPFIX data sets skipped because no live template matched
+     * their set id: the template was never received, expired, or was rejected
+     * at the `max_templates` cap. Their records are not decoded or counted in
+     * `data_records_processed` or `options_records_processed`. Added in ABI
+     * version 6.
+     */
+    uint64_t data_sets_unknown_template;
+    /**
      * Reserved for future counters. Always zero today; kept so fields can be
      * added within this space without changing the struct size or ABI. Which
      * slots carry meaning is tied to the C ABI version reported by the FFI
      * `netflow_analyzer_abi_version` function.
      */
-    uint64_t reserved[5];
+    uint64_t reserved[4];
 } NetflowAnalyzerStats;
 
 /**

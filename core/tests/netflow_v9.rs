@@ -29,6 +29,7 @@ fn decodes_v9_data_record_into_cache() {
     assert_eq!(stats.pkts_parsed, 1);
     assert_eq!(stats.templates_received, 1);
     assert_eq!(stats.data_records_processed, 1);
+    assert_eq!(stats.data_sets_unknown_template, 0);
     assert_eq!(stats.active_flows, 1);
     assert_eq!(stats.pkts_parse_error, 0);
 }
@@ -103,6 +104,7 @@ fn data_without_template_is_skipped() {
     let processed = ctx.process(&b.buf, PacketMeta::now()).expect("parse ok");
     assert_eq!(processed, 0);
     assert_eq!(ctx.active_flows(), 0);
+    assert_eq!(ctx.stats().data_sets_unknown_template, 1);
 }
 
 #[test]

@@ -135,6 +135,170 @@ fn v9_short_set_before_template_change_remains_ambiguous() {
 }
 
 #[test]
+fn v9_unknown_sets_left_by_an_early_stop_are_counted() {
+    let rejected = [
+        template_record(300, &[(4, 1)]),
+        template_record(100, &[(4, 1)]),
+    ]
+    .concat();
+    let cases: &[(&str, u16, Vec<Vec<u8>>, u64)] = &[
+        (
+            "unknown set after an ambiguous short set",
+            3,
+            vec![flowset(256, &[6, 0, 0, 0]), flowset(300, &[17, 0, 0, 0])],
+            1,
+        ),
+        (
+            "set whose template is skipped after an ambiguous short set",
+            4,
+            vec![
+                flowset(256, &[6, 0, 0, 0]),
+                flowset(0, &template_record(300, &[(4, 1)])),
+                flowset(300, &[17, 0, 0, 0]),
+            ],
+            0,
+        ),
+        (
+            "unknown sets before and after an ambiguous short set",
+            4,
+            vec![
+                flowset(300, &[17, 0, 0, 0]),
+                flowset(256, &[6, 0, 0, 0]),
+                flowset(301, &[17, 0, 0, 0]),
+            ],
+            2,
+        ),
+        (
+            "set after a rejected template set",
+            4,
+            vec![flowset(0, &rejected), flowset(300, &[17, 0, 0, 0])],
+            1,
+        ),
+        (
+            "unknown set after a skipped template set",
+            5,
+            vec![
+                flowset(256, &[6, 0, 0, 0]),
+                flowset(0, &template_record(300, &[(4, 1)])),
+                flowset(300, &[17, 0, 0, 0]),
+                flowset(301, &[17, 0, 0, 0]),
+            ],
+            1,
+        ),
+        (
+            "skipped options template set suppresses its data set",
+            5,
+            vec![
+                flowset(256, &[6, 0, 0, 0]),
+                flowset(
+                    1,
+                    &[260u16, 4, 4, 1, 4, 34, 4]
+                        .iter()
+                        .flat_map(|v| v.to_be_bytes())
+                        .collect::<Vec<_>>(),
+                ),
+                flowset(260, &[0, 0, 0, 1, 0, 0, 0, 1]),
+                flowset(300, &[17, 0, 0, 0]),
+            ],
+            1,
+        ),
+    ];
+    for (name, count, sets, expected) in cases {
+        let mut header = v9_header(7);
+        header[2..4].copy_from_slice(&count.to_be_bytes());
+        let mut all = vec![flowset(0, &template_record(256, &[(4, 1)]))];
+        all.extend(sets.iter().cloned());
+        let ctx = FlowContext::new();
+        let (result, records) = decode(&ctx, &packet(header, &all));
+        assert_eq!(result, Ok(0), "{name}");
+        assert!(records.is_empty(), "{name}");
+        let stats = ctx.stats();
+        assert_eq!(stats.malformed_packets, 1, "{name}");
+        assert_eq!(stats.data_sets_unknown_template, *expected, "{name}");
+    }
+}
+
+#[test]
+fn v9_many_skipped_templates_spill_to_bitset_and_trailing_stray_bytes_are_safe() {
+    let mut skipped_body = Vec::new();
+    for id in 300u16..320 {
+        skipped_body.extend_from_slice(&template_record(id, &[(4, 1)]));
+    }
+    let mut header = v9_header(7);
+    header[2..4].copy_from_slice(&25u16.to_be_bytes());
+    let mut sets = vec![
+        flowset(0, &template_record(256, &[(4, 1)])),
+        flowset(256, &[6, 0, 0, 0]),
+        flowset(0, &skipped_body),
+        flowset(300, &[17, 0, 0, 0]),
+        flowset(319, &[17, 0, 0, 0]),
+        flowset(400, &[17, 0, 0, 0]),
+    ];
+    let mut buf = packet(header, &sets);
+    buf.extend_from_slice(&[0xAA, 0xBB]);
+    let ctx = FlowContext::new();
+    let (result, records) = decode(&ctx, &buf);
+    assert_eq!(result, Ok(0));
+    assert!(records.is_empty());
+    let stats = ctx.stats();
+    assert_eq!(stats.malformed_packets, 1);
+    assert_eq!(stats.data_sets_unknown_template, 1);
+
+    // Trailing stray bytes (< 4) after an unknown set without an early stop.
+    sets.clear();
+    sets.push(flowset(300, &[17, 0, 0, 0]));
+    let mut stray = packet(v9_header(7), &sets);
+    stray.extend_from_slice(&[0x01, 0x02, 0x03]);
+    let ctx = FlowContext::new();
+    assert_eq!(decode(&ctx, &stray).0, Ok(0));
+    assert_eq!(ctx.stats().malformed_packets, 1);
+    assert_eq!(ctx.stats().data_sets_unknown_template, 1);
+}
+
+#[test]
+fn ipfix_unknown_sets_after_rejected_template_sets_are_counted() {
+    let mut bad_options = Builder::new();
+    bad_options
+        .put(300, 2)
+        .put(1, 2)
+        .put(0, 2)
+        .put(8, 2)
+        .put(4, 2);
+    let rejected_template = [
+        template_record(300, &[(4, 1)]),
+        template_record(3, &[(4, 1)]),
+    ]
+    .concat();
+
+    let cases: &[(&str, Vec<Vec<u8>>, u64)] = &[
+        (
+            "unknown sets before and after rejected template set are counted",
+            vec![
+                flowset(300, &[17, 0, 0, 0]),
+                flowset(2, &rejected_template),
+                flowset(301, &[17, 0, 0, 0]),
+            ],
+            2,
+        ),
+        (
+            "trailing set after rejected options template set is counted",
+            vec![flowset(3, &bad_options.buf), flowset(301, &[17, 0, 0, 0])],
+            1,
+        ),
+    ];
+
+    for (name, sets, expected) in cases {
+        let ctx = FlowContext::new();
+        let (result, records) = decode(&ctx, &packet(ipfix_header(7), sets));
+        assert_eq!(result, Ok(0), "{name}");
+        assert!(records.is_empty(), "{name}");
+        let stats = ctx.stats();
+        assert_eq!(stats.malformed_packets, 1, "{name}");
+        assert_eq!(stats.data_sets_unknown_template, *expected, "{name}");
+    }
+}
+
+#[test]
 fn v9_options_records_are_included_in_the_padding_budget() {
     let mut header = v9_header(7);
     header[2..4].copy_from_slice(&4u16.to_be_bytes());

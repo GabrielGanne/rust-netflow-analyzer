@@ -556,3 +556,18 @@ fn total_length_can_shorten_the_walk() {
     assert_eq!(ctx.stats().pkts_parsed, 1);
     assert_eq!(ctx.active_flows(), 0);
 }
+
+#[test]
+fn data_sets_without_template_are_skipped_and_counted() {
+    let msg = ipfix_message(&[
+        (260, &[0, 0, 0, 7, 0, 0, 0x03, 0xE8]),
+        (300, &1500u64.to_be_bytes()),
+        (301, &2500u64.to_be_bytes()),
+    ]);
+    let ctx = FlowContext::new();
+    assert_eq!(ctx.process(&msg, PacketMeta::now()), Ok(0));
+    let stats = ctx.stats();
+    assert_eq!(ctx.active_flows(), 0);
+    assert_eq!(stats.malformed_packets, 0);
+    assert_eq!(stats.data_sets_unknown_template, 3);
+}

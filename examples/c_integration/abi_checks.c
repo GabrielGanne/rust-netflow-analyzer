@@ -46,7 +46,7 @@ static_assert(offsetof(NetflowAnalyzerConfig, max_clock_skew_ns) == 48, "Config 
 static_assert(offsetof(NetflowAnalyzerConfig, manual_aging) == 56, "Config layout changed");
 static_assert(offsetof(NetflowAnalyzerConfig, reserved) == 64, "Config reserved tail moved");
 
-/* NetflowAnalyzerStats: twelve u64 counters/gauges, then [u64;6]. */
+/* NetflowAnalyzerStats: fourteen u64 counters/gauges, then [u64;4]. */
 static_assert(sizeof(NetflowAnalyzerStats) == 144, "Stats size changed (ABI break)");
 static_assert(NFA_ALIGNOF(NetflowAnalyzerStats) == 8, "Stats alignment changed (ABI break)");
 static_assert(offsetof(NetflowAnalyzerStats, pkts_parsed) == 0, "Stats layout changed");
@@ -62,7 +62,8 @@ static_assert(offsetof(NetflowAnalyzerStats, active_flows) == 72, "Stats layout 
 static_assert(offsetof(NetflowAnalyzerStats, options_templates_received) == 80, "Stats layout changed");
 static_assert(offsetof(NetflowAnalyzerStats, options_records_processed) == 88, "Stats layout changed");
 static_assert(offsetof(NetflowAnalyzerStats, templates_dropped) == 96, "Stats layout changed");
-static_assert(offsetof(NetflowAnalyzerStats, reserved) == 104, "Stats reserved tail moved");
+static_assert(offsetof(NetflowAnalyzerStats, data_sets_unknown_template) == 104, "Stats layout changed");
+static_assert(offsetof(NetflowAnalyzerStats, reserved) == 112, "Stats reserved tail moved");
 
 /* NetflowAnalyzerFlowRecord: addresses, ports, scope, counters, times, [u64;8]. */
 static_assert(sizeof(NetflowAnalyzerFlowRecord) == 216, "FlowRecord size changed (ABI break)");

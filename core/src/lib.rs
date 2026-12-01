@@ -160,6 +160,65 @@ fn v5_sampling_ratio(sampling_interval: u16) -> SamplingRatio {
     }
 }
 
+/// A NetFlow v9 suffix entry: the remaining payload length at a Set, the
+/// record bounds of the suffix from that Set, and whether that Set is a data
+/// set whose template was not cached.
+type V9Suffix = (usize, Option<(usize, usize)>, bool);
+
+/// Set of template IDs defined by skipped template sets during a trailing scan.
+/// Keeps up to 4 distinct IDs inline with zero heap allocation and spills to a
+/// 65,536-bit bitset beyond that for O(1) worst-case lookup.
+enum SkippedTemplates {
+    Inline { ids: [u16; 4], len: usize },
+    Bitset(Vec<u64>),
+}
+
+impl SkippedTemplates {
+    fn new() -> Self {
+        Self::Inline {
+            ids: [0; 4],
+            len: 0,
+        }
+    }
+
+    fn set_bit(words: &mut [u64], id: u16) {
+        let idx = usize::from(id);
+        words[idx / 64] |= 1 << (idx % 64);
+    }
+
+    fn contains(&self, id: u16) -> bool {
+        match self {
+            Self::Inline { ids, len } => ids[..*len].contains(&id),
+            Self::Bitset(words) => {
+                let idx = usize::from(id);
+                (words[idx / 64] >> (idx % 64)) & 1 != 0
+            }
+        }
+    }
+
+    fn insert(&mut self, id: u16) {
+        match self {
+            Self::Inline { ids, len } => {
+                if ids[..*len].contains(&id) {
+                    return;
+                }
+                if *len < ids.len() {
+                    ids[*len] = id;
+                    *len += 1;
+                    return;
+                }
+                let mut words = vec![0u64; 1024];
+                for &existing in &ids[..*len] {
+                    Self::set_bit(&mut words, existing);
+                }
+                Self::set_bit(&mut words, id);
+                *self = Self::Bitset(words);
+            }
+            Self::Bitset(words) => Self::set_bit(words, id),
+        }
+    }
+}
+
 /// Returns false for a Template Withdrawal (a zero-field record, RFC 7011 §8.1).
 ///
 /// Withdrawals are ignored for every transport: RFC 7011 §8.4 requires UDP
@@ -539,7 +598,8 @@ impl FlowContext {
         }
 
         let mut data_records = 0usize;
-        let mut v9_suffixes = Vec::new();
+        let mut unknown_data_sets = 0u64;
+        let mut v9_suffixes: Vec<V9Suffix> = Vec::new();
         let mut v9_remaining = match &header {
             ParsedHeader::V9(h) => Some(usize::from(h.count)),
             _ => None,
@@ -653,13 +713,13 @@ impl FlowContext {
                                     let count = v9_remaining.and_then(|remaining| {
                                         while v9_suffixes
                                             .last()
-                                            .is_some_and(|(len, _)| *len > payload.len())
+                                            .is_some_and(|(len, ..)| *len > payload.len())
                                         {
                                             v9_suffixes.pop();
                                         }
                                         if v9_suffixes
                                             .last()
-                                            .is_none_or(|(len, _)| *len != payload.len())
+                                            .is_none_or(|(len, ..)| *len != payload.len())
                                         {
                                             v9_suffixes = self.v9_suffix_bounds(
                                                 exporter,
@@ -668,7 +728,8 @@ impl FlowContext {
                                                 receipt_time_ns,
                                             );
                                         }
-                                        let (after_min, after_max) = v9_suffixes.last()?.1?;
+                                        let (_, after, _) = v9_suffixes.last()?;
+                                        let (after_min, after_max) = (*after)?;
                                         let lower =
                                             minimum.max(remaining.saturating_sub(after_max));
                                         let upper = maximum.min(remaining.checked_sub(after_min)?);
@@ -695,6 +756,7 @@ impl FlowContext {
                             data_records += records;
                         }
                     } else {
+                        unknown_data_sets += 1;
                         v9_remaining = None;
                     }
                 }
@@ -716,12 +778,95 @@ impl FlowContext {
                 .malformed_packets
                 .fetch_add(1, Ordering::Relaxed);
         }
+        if payload.len() >= 4 {
+            unknown_data_sets += self.count_unknown_template_sets(
+                exporter,
+                scope,
+                version,
+                payload,
+                &v9_suffixes,
+                receipt_time_ns,
+            );
+        }
+        if unknown_data_sets > 0 {
+            self.counters
+                .data_sets_unknown_template
+                .fetch_add(unknown_data_sets, Ordering::Relaxed);
+        }
 
         self.counters
             .data_records_processed
             .fetch_add(data_records as u64, Ordering::Relaxed);
 
         Ok(data_records)
+    }
+
+    /// Counts the data sets left unwalked by an early stop whose template is
+    /// not cached, so they are reported like those skipped during the walk.
+    /// A data set whose template is defined by a skipped set earlier in the
+    /// same packet is not counted, and counting stops at a template set that
+    /// cannot be parsed since the templates it defines are unknown. `known`
+    /// holds the NetFlow v9 suffix entries computed since the last applied
+    /// template set; the template lookups they recorded are reused instead of
+    /// repeated.
+    fn count_unknown_template_sets(
+        &self,
+        exporter: ExporterKey,
+        scope: Scope,
+        version: ProtocolVersion,
+        mut payload: &[u8],
+        mut known: &[V9Suffix],
+        now_ns: u64,
+    ) -> u64 {
+        let mut skipped_templates = SkippedTemplates::new();
+        let mut unknown = 0u64;
+        while let Ok((rest, set)) = parser::parse_flowset_header(payload) {
+            let Some((body, remainder)) = usize::from(set.length)
+                .checked_sub(4)
+                .and_then(|len| rest.split_at_checked(len))
+            else {
+                break;
+            };
+            let len = payload.len();
+            payload = remainder;
+            let defined = match (version, set.set_id) {
+                (ProtocolVersion::Ipfix, SET_ID_IPFIX_TEMPLATE)
+                | (ProtocolVersion::NetflowV9, FLOWSET_ID_V9_TEMPLATE) => {
+                    parser::parse_template_set(body, version).map(|(_, t)| t)
+                }
+                (ProtocolVersion::Ipfix, SET_ID_IPFIX_OPTIONS) => {
+                    parser::parse_ipfix_options_template_set(body).map(|(_, t)| t)
+                }
+                (ProtocolVersion::NetflowV9, FLOWSET_ID_V9_OPTIONS) => {
+                    parser::parse_v9_options_template_set(body).map(|(_, t)| t)
+                }
+                (_, id) if id < FIRST_DATA_SET_ID => continue,
+                (_, id) => {
+                    while let Some(((entry_len, ..), rest)) = known.split_last() {
+                        if *entry_len <= len {
+                            break;
+                        }
+                        known = rest;
+                    }
+                    let missing = || match known.last() {
+                        Some((entry_len, _, missing)) if *entry_len == len => *missing,
+                        // This lookup can evict an expired template. Once evicted,
+                        // even a packet processed later with a pre-expiry receipt
+                        // time needs a fresh definition.
+                        _ => self.templates.get(exporter, scope, id, now_ns).is_none(),
+                    };
+                    unknown += u64::from(!skipped_templates.contains(id) && missing());
+                    continue;
+                }
+            };
+            let Ok(templates) = defined else {
+                break;
+            };
+            for template in templates.iter().filter(|t| is_definition(t)) {
+                skipped_templates.insert(template.template_id);
+            }
+        }
+        unknown
     }
 
     /// Bounds records in later Sets without applying their options or emitting
@@ -732,7 +877,7 @@ impl FlowContext {
         scope: Scope,
         mut payload: &[u8],
         now_ns: u64,
-    ) -> Vec<(usize, Option<(usize, usize)>)> {
+    ) -> Vec<V9Suffix> {
         let mut sets = Vec::new();
         while !payload.is_empty() {
             let len = payload.len();
@@ -740,38 +885,39 @@ impl FlowContext {
                 let (rest, set) = parser::parse_flowset_header(payload).ok()?;
                 let length = usize::from(set.length).checked_sub(4)?;
                 let body = rest.get(..length)?;
-                let bounds = if matches!(set.set_id, FLOWSET_ID_V9_TEMPLATE | FLOWSET_ID_V9_OPTIONS)
-                {
-                    None
-                } else if set.set_id >= FIRST_DATA_SET_ID {
-                    self.templates
-                        .get(exporter, scope, set.set_id, now_ns)
-                        .and_then(|template| v9_record_bounds(&template, body))
-                } else {
-                    Some((0, 0))
-                };
-                Some((&rest[length..], bounds))
+                let (bounds, missing) =
+                    if matches!(set.set_id, FLOWSET_ID_V9_TEMPLATE | FLOWSET_ID_V9_OPTIONS) {
+                        (None, false)
+                    } else if set.set_id >= FIRST_DATA_SET_ID {
+                        match self.templates.get(exporter, scope, set.set_id, now_ns) {
+                            Some(template) => (v9_record_bounds(&template, body), false),
+                            None => (None, true),
+                        }
+                    } else {
+                        (Some((0, 0)), false)
+                    };
+                Some((&rest[length..], bounds, missing))
             })();
             match parsed {
-                Some((rest, bounds)) => {
-                    sets.push((len, bounds));
+                Some((rest, bounds, missing)) => {
+                    sets.push((len, bounds, missing));
                     payload = rest;
                 }
                 None => {
-                    sets.push((len, None));
+                    sets.push((len, None, false));
                     break;
                 }
             }
         }
         let mut bounds = Some((0usize, 0usize));
-        let mut suffixes = vec![(0, bounds)];
-        for (len, set_bounds) in sets.into_iter().rev() {
+        let mut suffixes = vec![(0, bounds, false)];
+        for (len, set_bounds, missing) in sets.into_iter().rev() {
             bounds = bounds
                 .zip(set_bounds)
                 .and_then(|((min, max), (lower, upper))| {
                     Some((min.checked_add(lower)?, max.checked_add(upper)?))
                 });
-            suffixes.push((len, bounds));
+            suffixes.push((len, bounds, missing));
         }
         suffixes
     }

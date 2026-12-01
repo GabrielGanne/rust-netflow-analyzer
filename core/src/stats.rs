@@ -30,6 +30,9 @@ pub(crate) struct InternalCounters {
     /// Template and options template definitions rejected because the
     /// template cache was full of live templates.
     pub(crate) templates_dropped: AtomicU64,
+    /// NetFlow v9 and IPFIX data sets skipped because their template was not
+    /// cached (never received, expired, or rejected at the cap).
+    pub(crate) data_sets_unknown_template: AtomicU64,
     /// Options templates decoded and stored (NetFlow v9 set id 1, IPFIX set id 3).
     pub(crate) options_templates_received: AtomicU64,
     pub(crate) data_records_processed: AtomicU64,
@@ -85,11 +88,17 @@ pub struct NetflowAnalyzerStats {
     /// template stays unknown, so its data sets cannot be decoded. Added in
     /// ABI version 6.
     pub templates_dropped: u64,
+    /// NetFlow v9 and IPFIX data sets skipped because no live template matched
+    /// their set id: the template was never received, expired, or was rejected
+    /// at the `max_templates` cap. Their records are not decoded or counted in
+    /// `data_records_processed` or `options_records_processed`. Added in ABI
+    /// version 6.
+    pub data_sets_unknown_template: u64,
     /// Reserved for future counters. Always zero today; kept so fields can be
     /// added within this space without changing the struct size or ABI. Which
     /// slots carry meaning is tied to the C ABI version reported by the FFI
     /// `netflow_analyzer_abi_version` function.
-    pub reserved: [u64; 5],
+    pub reserved: [u64; 4],
 }
 
 impl InternalCounters {
@@ -110,7 +119,8 @@ impl InternalCounters {
             options_templates_received: self.options_templates_received.load(Ordering::Relaxed),
             options_records_processed: self.options_records_processed.load(Ordering::Relaxed),
             templates_dropped: self.templates_dropped.load(Ordering::Relaxed),
-            reserved: [0; 5],
+            data_sets_unknown_template: self.data_sets_unknown_template.load(Ordering::Relaxed),
+            reserved: [0; 4],
         }
     }
 }

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `NetflowAnalyzerStats::data_sets_unknown_template` counts NetFlow v9 and IPFIX data sets skipped because no live template matched their set id. It takes the second `reserved` slot of the C struct within the still-unreleased ABI version 6.
 - `NetflowAnalyzerDataRecord` shrinks from 72 to 64 bytes, one cache line: its `reserved` tail is now `[u64; 3]`. The change stays within the still-unreleased ABI version 6.
 - `NetflowAnalyzerStats::templates_dropped` counts template and options template definitions rejected because the template cache already holds `max_templates` live templates. It takes the first `reserved` slot of the C struct within the still-unreleased ABI version 6.
 - `elements` module generated from the vendored IANA IPFIX registries (`data/iana/`): an `elements::*` constant per Information Element and `elements::lookup` for its name, abstract data type, semantics, units, and status. `make iana-check` compares the snapshot with iana.org; `make iana-update` refreshes it and regenerates the table.

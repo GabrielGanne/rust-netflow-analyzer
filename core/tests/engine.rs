@@ -173,6 +173,70 @@ fn template_cap_bounds_growth_under_flood() {
 }
 
 #[test]
+fn unknown_template_counter_tracks_cap_drops_and_expiry() {
+    let cfg = EngineConfig {
+        max_templates: 1,
+        ..EngineConfig::default()
+    };
+    let ctx = FlowContext::with_config(cfg);
+    let t0 = 1_700_000_000_000_000_000;
+
+    let mut b = Builder::new();
+    b.put(9, 2)
+        .put(4, 2)
+        .put(1000, 4)
+        .put(1_700_000_000, 4)
+        .put(1, 4)
+        .put(42, 4)
+        // Two 4-byte single-field templates; max_templates=1 drops 257.
+        .put(0, 2)
+        .put(20, 2)
+        .put(256, 2)
+        .put(1, 2)
+        .put(8, 2)
+        .put(4, 2)
+        .put(257, 2)
+        .put(1, 2)
+        .put(8, 2)
+        .put(4, 2)
+        // Data set 256 decodes; data set 257 is unknown due to cap drop.
+        .put(256, 2)
+        .put(8, 2)
+        .put(0x0A00_0001, 4)
+        .put(257, 2)
+        .put(8, 2)
+        .put(0x0A00_0002, 4);
+
+    assert_eq!(ctx.process(&b.buf, PacketMeta::at(t0)), Ok(1));
+    let stats = ctx.stats();
+    assert_eq!(stats.malformed_packets, 0);
+    assert_eq!(stats.templates_dropped, 1);
+    assert_eq!(stats.data_sets_unknown_template, 1);
+
+    // Send data set 256 after template 256 has expired (30-minute lifetime).
+    let mut expired = Builder::new();
+    expired
+        .put(9, 2)
+        .put(1, 2)
+        .put(1000, 4)
+        .put(1_700_000_000 + 31 * 60, 4)
+        .put(2, 4)
+        .put(42, 4)
+        .put(256, 2)
+        .put(8, 2)
+        .put(0x0A00_0001, 4);
+
+    let after_expiry = t0 + 31 * 60 * 1_000_000_000;
+    assert_eq!(
+        ctx.process(&expired.buf, PacketMeta::at(after_expiry)),
+        Ok(0)
+    );
+    let stats = ctx.stats();
+    assert_eq!(stats.malformed_packets, 0);
+    assert_eq!(stats.data_sets_unknown_template, 2);
+}
+
+#[test]
 fn background_aging_evicts_and_emits() {
     let cfg = EngineConfig {
         aging: AgingConfig {
