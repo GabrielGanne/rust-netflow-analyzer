@@ -29,7 +29,7 @@
 
 #include "netflow-analyzer.h"
 
-/* NetflowAnalyzerConfig: five u64 knobs, two bools (+6 pad), two u64, [u64;7].
+/* NetflowAnalyzerConfig: five u64 knobs, two bools (+6 pad), two u64, one i64, [u64;6].
  * Size, alignment, and every field offset are pinned so a reorder of the two
  * equal-width `u64` knobs (invisible to size alone) is still caught. The Rust
  * side pins the identical numbers in `public_struct_layout_is_pinned`. */
@@ -44,7 +44,8 @@ static_assert(offsetof(NetflowAnalyzerConfig, clock_sync_check_enabled) == 40, "
 static_assert(offsetof(NetflowAnalyzerConfig, clock_fallback_to_receipt_time) == 41, "Config layout changed");
 static_assert(offsetof(NetflowAnalyzerConfig, max_clock_skew_ns) == 48, "Config layout changed");
 static_assert(offsetof(NetflowAnalyzerConfig, manual_aging) == 56, "Config layout changed");
-static_assert(offsetof(NetflowAnalyzerConfig, reserved) == 64, "Config reserved tail moved");
+static_assert(offsetof(NetflowAnalyzerConfig, template_lifetime_secs) == 64, "Config layout changed");
+static_assert(offsetof(NetflowAnalyzerConfig, reserved) == 72, "Config reserved tail moved");
 
 /* NetflowAnalyzerStats: fourteen u64 counters/gauges, then [u64;4]. */
 static_assert(sizeof(NetflowAnalyzerStats) == 144, "Stats size changed (ABI break)");

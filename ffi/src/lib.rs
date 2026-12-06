@@ -357,11 +357,17 @@ pub struct NetflowAnalyzerConfig {
     /// `NETFLOW_ANALYZER_META_RECEIPT_TIME`, for example for capture replay.
     /// Zero keeps the background thread.
     pub manual_aging: u64,
+    /// Template lifetime in seconds after its latest definition or refresh.
+    /// Zero selects the default (30 minutes); -1 never expires templates, for
+    /// TCP/SCTP Transport Sessions, in which case the host must call
+    /// `netflow_analyzer_purge_exporter` when a session ends. Any other
+    /// negative value makes [`netflow_analyzer_create`] return null.
+    pub template_lifetime_secs: i64,
     /// Reserved for future settings. The caller must zero these (zero-initialize
     /// the whole struct); the engine ignores them today, so a new field added
     /// here later defaults to "unset" for callers that only zeroed it. Kept so
     /// the struct can grow without changing its size or ABI.
-    pub reserved: [u64; 7],
+    pub reserved: [u64; 6],
 }
 
 /// Wrapper that lets us move the host's opaque `user_data` pointer onto the
@@ -387,7 +393,8 @@ pub struct NetflowAnalyzerContext {
     user_data: SendUserData,
 }
 
-fn engine_config_from(cfg: &NetflowAnalyzerConfig) -> EngineConfig {
+/// Returns `None` when `cfg` holds an invalid setting.
+fn engine_config_from(cfg: &NetflowAnalyzerConfig) -> Option<EngineConfig> {
     let defaults = EngineConfig::default();
     let nonzero = |value: u64, fallback: usize| {
         if value == 0 {
@@ -404,24 +411,30 @@ fn engine_config_from(cfg: &NetflowAnalyzerConfig) -> EngineConfig {
         }
     };
 
-    EngineConfig {
-        max_flows: nonzero(cfg.max_flows, defaults.max_flows),
-        max_templates: nonzero(cfg.max_templates, defaults.max_templates),
-        aging: AgingConfig {
-            idle_timeout: secs(cfg.idle_timeout_secs, defaults.aging.idle_timeout),
-            active_timeout: secs(cfg.active_timeout_secs, defaults.aging.active_timeout),
-            scan_interval: secs(cfg.scan_interval_secs, defaults.aging.scan_interval),
+    let mut engine = defaults;
+    engine.max_flows = nonzero(cfg.max_flows, defaults.max_flows);
+    engine.max_templates = nonzero(cfg.max_templates, defaults.max_templates);
+    engine.template_lifetime = match cfg.template_lifetime_secs {
+        0 => defaults.template_lifetime,
+        -1 => None,
+        secs @ 1.. => Some(Duration::from_secs(secs as u64)),
+        _ => return None,
+    };
+    engine.aging = AgingConfig {
+        idle_timeout: secs(cfg.idle_timeout_secs, defaults.aging.idle_timeout),
+        active_timeout: secs(cfg.active_timeout_secs, defaults.aging.active_timeout),
+        scan_interval: secs(cfg.scan_interval_secs, defaults.aging.scan_interval),
+    };
+    engine.clock = ClockConfig {
+        sync_check_enabled: cfg.clock_sync_check_enabled,
+        max_skew: if cfg.max_clock_skew_ns == 0 {
+            defaults.clock.max_skew
+        } else {
+            Duration::from_nanos(cfg.max_clock_skew_ns)
         },
-        clock: ClockConfig {
-            sync_check_enabled: cfg.clock_sync_check_enabled,
-            max_skew: if cfg.max_clock_skew_ns == 0 {
-                defaults.clock.max_skew
-            } else {
-                Duration::from_nanos(cfg.max_clock_skew_ns)
-            },
-            fallback_to_receipt_time: cfg.clock_fallback_to_receipt_time,
-        },
-    }
+        fallback_to_receipt_time: cfg.clock_fallback_to_receipt_time,
+    };
+    Some(engine)
 }
 
 /// Returns the ABI version the linked library was built with
@@ -455,7 +468,8 @@ pub extern "C" fn netflow_analyzer_abi_version() -> u32 {
 /// with `NETFLOW_ANALYZER_META_RECEIPT_TIME` timestamps, which the wall-clock
 /// thread would otherwise age against.
 ///
-/// Returns null on failure to spawn the background aging thread.
+/// Returns null on an invalid `config` setting or on failure to spawn the
+/// background aging thread.
 ///
 /// # Safety
 /// `config` must be either null or a valid pointer to a `NetflowAnalyzerConfig`.
@@ -470,7 +484,10 @@ pub unsafe extern "C" fn netflow_analyzer_create(
         let (engine_cfg, manual_aging) = if config.is_null() {
             (EngineConfig::default(), false)
         } else {
-            (engine_config_from(&*config), (*config).manual_aging != 0)
+            let Some(engine_cfg) = engine_config_from(&*config) else {
+                return std::ptr::null_mut();
+            };
+            (engine_cfg, (*config).manual_aging != 0)
         };
 
         let internal = Arc::new(FlowContext::with_config(engine_cfg));
@@ -1126,12 +1143,14 @@ mod tests {
             clock_fallback_to_receipt_time: false,
             max_clock_skew_ns: 0,
             manual_aging: 0,
-            reserved: [0; 7],
+            template_lifetime_secs: 0,
+            reserved: [0; 6],
         };
         let defaults = EngineConfig::default();
-        let cfg = engine_config_from(&zero);
+        let cfg = engine_config_from(&zero).expect("valid config");
         assert_eq!(cfg.max_flows, defaults.max_flows);
         assert_eq!(cfg.max_templates, defaults.max_templates);
+        assert_eq!(cfg.template_lifetime, defaults.template_lifetime);
         assert_eq!(cfg.aging.idle_timeout, defaults.aging.idle_timeout);
         assert_eq!(cfg.aging.active_timeout, defaults.aging.active_timeout);
         assert_eq!(cfg.aging.scan_interval, defaults.aging.scan_interval);
@@ -1150,9 +1169,10 @@ mod tests {
             clock_fallback_to_receipt_time: true,
             max_clock_skew_ns: 123,
             manual_aging: 0,
-            reserved: [0; 7],
+            template_lifetime_secs: 7200,
+            reserved: [0; 6],
         };
-        let cfg = engine_config_from(&custom);
+        let cfg = engine_config_from(&custom).expect("valid config");
         assert_eq!(cfg.max_flows, 10);
         assert_eq!(cfg.max_templates, 5);
         assert_eq!(cfg.aging.idle_timeout, Duration::from_secs(7));
@@ -1161,6 +1181,31 @@ mod tests {
         assert!(cfg.clock.sync_check_enabled);
         assert!(cfg.clock.fallback_to_receipt_time);
         assert_eq!(cfg.clock.max_skew, Duration::from_nanos(123));
+        assert_eq!(cfg.template_lifetime, Some(Duration::from_secs(7200)));
+    }
+
+    #[test]
+    fn config_template_lifetime_sentinels() {
+        let mut config = NetflowAnalyzerConfig {
+            max_flows: 0,
+            max_templates: 0,
+            idle_timeout_secs: 0,
+            active_timeout_secs: 0,
+            scan_interval_secs: 0,
+            clock_sync_check_enabled: false,
+            clock_fallback_to_receipt_time: false,
+            max_clock_skew_ns: 0,
+            manual_aging: 1,
+            template_lifetime_secs: -1,
+            reserved: [0; 6],
+        };
+        let cfg = engine_config_from(&config).expect("-1 is valid");
+        assert_eq!(cfg.template_lifetime, None);
+
+        config.template_lifetime_secs = -2;
+        assert!(engine_config_from(&config).is_none());
+        let ctx = unsafe { netflow_analyzer_create(&config, Some(count_cb), ptr::null_mut()) };
+        assert!(ctx.is_null(), "invalid lifetime is rejected");
     }
 
     #[test]
@@ -1215,7 +1260,8 @@ mod tests {
             clock_fallback_to_receipt_time: false,
             max_clock_skew_ns: 0,
             manual_aging: 1,
-            reserved: [0; 7],
+            template_lifetime_secs: 0,
+            reserved: [0; 6],
         };
         let ctx = unsafe { netflow_analyzer_create(&config, Some(count_cb), ud) };
         assert!(!ctx.is_null());
@@ -1472,7 +1518,8 @@ mod tests {
             clock_fallback_to_receipt_time: false,
             max_clock_skew_ns: 10,
             manual_aging: 0,
-            reserved: [0; 7],
+            template_lifetime_secs: 0,
+            reserved: [0; 6],
         };
         let state = TestState {
             count: AtomicU32::new(0),
@@ -1779,7 +1826,11 @@ mod tests {
         );
         assert_eq!(offset_of!(NetflowAnalyzerConfig, max_clock_skew_ns), 48);
         assert_eq!(offset_of!(NetflowAnalyzerConfig, manual_aging), 56);
-        assert_eq!(offset_of!(NetflowAnalyzerConfig, reserved), 64);
+        assert_eq!(
+            offset_of!(NetflowAnalyzerConfig, template_lifetime_secs),
+            64
+        );
+        assert_eq!(offset_of!(NetflowAnalyzerConfig, reserved), 72);
 
         assert_eq!(size_of::<NetflowAnalyzerStats>(), 144);
         assert_eq!(align_of::<NetflowAnalyzerStats>(), 8);
@@ -1916,7 +1967,8 @@ mod tests {
             clock_fallback_to_receipt_time: false,
             max_clock_skew_ns: 0,
             manual_aging: 0,
-            reserved: [0; 7],
+            template_lifetime_secs: 0,
+            reserved: [0; 6],
         };
         let state = TestState {
             count: AtomicU32::new(0),

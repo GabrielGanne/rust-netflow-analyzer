@@ -14,15 +14,13 @@ use netflow_analyzer_core::{AgingConfig, EngineConfig, FlowContext, FlowRecord, 
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Configure the engine with cache caps and aging timeouts
-    let config = EngineConfig {
-        max_flows: 100_000,
-        max_templates: 10_000,
-        aging: AgingConfig {
-            idle_timeout: Duration::from_secs(30),
-            active_timeout: Duration::from_secs(120),
-            scan_interval: Duration::from_secs(5),
-        },
-        ..EngineConfig::default()
+    let mut config = EngineConfig::default();
+    config.max_flows = 100_000;
+    config.max_templates = 10_000;
+    config.aging = AgingConfig {
+        idle_timeout: Duration::from_secs(30),
+        active_timeout: Duration::from_secs(120),
+        scan_interval: Duration::from_secs(5),
     };
 
     let ctx = Arc::new(FlowContext::with_config(config));

@@ -75,9 +75,12 @@ pub use stats::NetflowAnalyzerStats;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cache::{AgingHandle, FlowCache, TemplateCache, DEFAULT_MAX_FLOWS, DEFAULT_MAX_TEMPLATES};
+use cache::{
+    AgingHandle, FlowCache, TemplateCache, DEFAULT_MAX_FLOWS, DEFAULT_MAX_TEMPLATES,
+    DEFAULT_TEMPLATE_LIFETIME,
+};
 use clock::{ClockDecision, ClockTracker};
 use parser::{
     NetflowV5Header, ParsedHeader, ProtocolVersion, FIRST_DATA_SET_ID, FLOWSET_ID_V9_OPTIONS,
@@ -270,12 +273,25 @@ pub(crate) fn now_unix_ns() -> u64 {
 }
 
 /// Top-level engine configuration combining cache caps and aging timings.
+///
+/// Start from [`EngineConfig::default`] and override individual fields; the
+/// struct is non-exhaustive so new settings can be added without breaking callers.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy)]
 pub struct EngineConfig {
     /// Maximum number of active flows retained in the flow cache before dropping new flows.
     pub max_flows: usize,
     /// Maximum number of templates retained in the template cache.
     pub max_templates: usize,
+    /// How long a template stays usable after its latest definition or refresh;
+    /// defaults to [`cache::DEFAULT_TEMPLATE_LIFETIME`]. RFC 7011 §8.4 lets UDP
+    /// collectors expire templates and recommends at least 3 times the
+    /// exporter's template retransmission interval.
+    ///
+    /// `None` never expires templates, matching TCP/SCTP Transport Sessions
+    /// (RFC 7011 §8, §8.1). Template Withdrawals are ignored, so the host must
+    /// then call [`FlowContext::purge_exporter`] when a session ends.
+    pub template_lifetime: Option<Duration>,
     /// Timeout and scan interval parameters for the background aging thread.
     pub aging: AgingConfig,
     /// Clock synchronization and skew tolerance settings.
@@ -287,6 +303,7 @@ impl Default for EngineConfig {
         Self {
             max_flows: DEFAULT_MAX_FLOWS,
             max_templates: DEFAULT_MAX_TEMPLATES,
+            template_lifetime: Some(DEFAULT_TEMPLATE_LIFETIME),
             aging: AgingConfig::default(),
             clock: ClockConfig::default(),
         }
@@ -387,7 +404,7 @@ impl FlowContext {
     pub fn with_config(cfg: EngineConfig) -> Self {
         Self {
             counters: Arc::new(InternalCounters::default()),
-            templates: Arc::new(TemplateCache::new(cfg.max_templates)),
+            templates: Arc::new(TemplateCache::new(cfg.max_templates, cfg.template_lifetime)),
             flows: Arc::new(FlowCache::new(cfg.max_flows)),
             clocks: Arc::new(ClockTracker::new(cfg.max_templates)),
             sampling: Arc::new(SamplingTracker::new(cfg.max_templates)),

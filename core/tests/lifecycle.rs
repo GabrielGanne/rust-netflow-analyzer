@@ -21,14 +21,13 @@ const T0: u64 = 1_700_000_000_000_000_000;
 const SECOND: u64 = 1_000_000_000;
 
 fn aging(idle_secs: u64, active_secs: u64) -> EngineConfig {
-    EngineConfig {
-        aging: AgingConfig {
-            idle_timeout: Duration::from_secs(idle_secs),
-            active_timeout: Duration::from_secs(active_secs),
-            scan_interval: Duration::from_secs(3600),
-        },
-        ..EngineConfig::default()
-    }
+    let mut cfg = EngineConfig::default();
+    cfg.aging = AgingConfig {
+        idle_timeout: Duration::from_secs(idle_secs),
+        active_timeout: Duration::from_secs(active_secs),
+        scan_interval: Duration::from_secs(3600),
+    };
+    cfg
 }
 
 /// A v5 flow whose source address encodes `id`, carrying `octets` bytes.
@@ -230,10 +229,8 @@ fn concurrent_ingestion_and_age_at_conserve_bytes() {
 
 #[test]
 fn flow_cap_holds_under_concurrent_load() {
-    let cfg = EngineConfig {
-        max_flows: 100,
-        ..aging(3600, 3600)
-    };
+    let mut cfg = aging(3600, 3600);
+    cfg.max_flows = 100;
     let ctx = FlowContext::with_config(cfg);
     let peak = AtomicU64::new(0);
     ingest_concurrently(&ctx, 8, 1_000, 1_000, |_| {

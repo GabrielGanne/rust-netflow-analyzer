@@ -10,6 +10,7 @@
  *   - fused decode + aggregation, flushed back through the flow callback;
  *   - capture replay with explicit timestamps and manual aging;
  *   - a decode-only context with per-record and per-field callbacks;
+ *   - configurable template expiry and cache slot reclamation;
  *   - null and empty inputs.
  * Every emitted record's fields are checked. Build with the local Makefile.
  */
@@ -106,31 +107,32 @@ static void on_data_record(const NetflowAnalyzerDataRecord *rec, void *user_data
            bytes->data_type);
 }
 
-/* Builds a NetFlow v9 packet: header + template FlowSet + data FlowSet. */
-static size_t build_v9_packet(uint8_t *buf) {
+/* Builds a NetFlow v9 data packet, optionally with its template. */
+static size_t build_v9_packet(uint8_t *buf, bool include_template) {
     size_t off = 0;
 
     /* --- v9 header (20 bytes) --- */
     put_be(buf, &off, 9, 2);              /* version */
-    put_be(buf, &off, 2, 2);              /* count (records) */
+    put_be(buf, &off, include_template ? 2 : 1, 2); /* count (records) */
     put_be(buf, &off, 1000, 4);           /* sys uptime ms */
     put_be(buf, &off, EXPORT_SECONDS, 4); /* unix seconds */
     put_be(buf, &off, 1, 4);              /* sequence number */
     put_be(buf, &off, 42, 4);             /* source id (observation domain) */
 
-    /* --- template FlowSet (id 0) --- */
-    /* 7 fields: IN_BYTES, IN_PKTS, IPV4_SRC, IPV4_DST, SRC_PORT, DST_PORT, PROTO */
-    put_be(buf, &off, 0, 2);          /* flowset id = 0 (template) */
-    put_be(buf, &off, 36, 2);         /* flowset length = 4 + 4 + 7*4 */
-    put_be(buf, &off, 256, 2);        /* template id */
-    put_be(buf, &off, 7, 2);          /* field count */
-    put_be(buf, &off, 1, 2);  put_be(buf, &off, 4, 2);  /* IN_BYTES (4) */
-    put_be(buf, &off, 2, 2);  put_be(buf, &off, 4, 2);  /* IN_PKTS (4) */
-    put_be(buf, &off, 8, 2);  put_be(buf, &off, 4, 2);  /* IPV4_SRC_ADDR (4) */
-    put_be(buf, &off, 12, 2); put_be(buf, &off, 4, 2);  /* IPV4_DST_ADDR (4) */
-    put_be(buf, &off, 7, 2);  put_be(buf, &off, 2, 2);  /* L4_SRC_PORT (2) */
-    put_be(buf, &off, 11, 2); put_be(buf, &off, 2, 2);  /* L4_DST_PORT (2) */
-    put_be(buf, &off, 4, 2);  put_be(buf, &off, 1, 2);  /* PROTOCOL (1) */
+    if (include_template) {
+        /* --- template FlowSet (id 0) --- */
+        put_be(buf, &off, 0, 2);          /* flowset id = 0 (template) */
+        put_be(buf, &off, 36, 2);         /* flowset length = 4 + 4 + 7*4 */
+        put_be(buf, &off, 256, 2);        /* template id */
+        put_be(buf, &off, 7, 2);          /* field count */
+        put_be(buf, &off, 1, 2);  put_be(buf, &off, 4, 2);  /* IN_BYTES (4) */
+        put_be(buf, &off, 2, 2);  put_be(buf, &off, 4, 2);  /* IN_PKTS (4) */
+        put_be(buf, &off, 8, 2);  put_be(buf, &off, 4, 2);  /* IPV4_SRC_ADDR (4) */
+        put_be(buf, &off, 12, 2); put_be(buf, &off, 4, 2);  /* IPV4_DST_ADDR (4) */
+        put_be(buf, &off, 7, 2);  put_be(buf, &off, 2, 2);  /* L4_SRC_PORT (2) */
+        put_be(buf, &off, 11, 2); put_be(buf, &off, 2, 2);  /* L4_DST_PORT (2) */
+        put_be(buf, &off, 4, 2);  put_be(buf, &off, 1, 2);  /* PROTOCOL (1) */
+    }
 
     /* --- data FlowSet (id 256) --- */
     /* record length = 4+4+4+4+2+2+1 = 21 bytes */
@@ -273,6 +275,63 @@ static void decode_only(const uint8_t *packet, uint32_t len) {
     netflow_analyzer_destroy(ctx);
 }
 
+static void template_lifetime(const uint8_t *packet, uint32_t len) {
+    uint8_t data_only[256];
+    uint32_t data_len = (uint32_t)build_v9_packet(data_only, false);
+    const struct {
+        int64_t lifetime_secs;
+        uint64_t check_after_secs;
+    } cases[] = {
+        {0, 30 * 60},
+        {2 * 60 * 60, 2 * 60 * 60},
+        {-1, 2 * 60 * 60},
+    };
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        NetflowAnalyzerConfig config = {0};
+        config.max_templates = 1;
+        config.manual_aging = 1;
+        config.template_lifetime_secs = cases[i].lifetime_secs;
+        NetflowAnalyzerContext *ctx = netflow_analyzer_create(&config, NULL, NULL);
+        CHECK(ctx != NULL);
+        if (ctx == NULL) {
+            continue;
+        }
+
+        const uint64_t receipt = EXPORT_TIME_NS + 2 * NS_PER_SECOND;
+        const uint64_t boundary = receipt + cases[i].check_after_secs * NS_PER_SECOND;
+        Collector decoded = {0};
+        NetflowAnalyzerPacketMeta meta = received_at(receipt);
+        CHECK(netflow_analyzer_decode(ctx, packet, len, &meta, on_record, &decoded) == 1);
+        meta.receipt_time_ns = boundary - 1;
+        CHECK(netflow_analyzer_age_at(ctx, boundary - 1) == 0);
+        CHECK(netflow_analyzer_decode(ctx, data_only, data_len, &meta, on_record, &decoded) == 1);
+        CHECK(netflow_analyzer_age_at(ctx, boundary) == 0);
+
+        /* Keep the earlier receipt time to verify aging already evicted it. */
+        const int survives = cases[i].lifetime_secs == -1;
+        CHECK(netflow_analyzer_decode(ctx, data_only, data_len, &meta, on_record, &decoded) == survives);
+        CHECK(decoded.count == 2u + (unsigned)survives);
+        if (survives) {
+            CHECK(netflow_analyzer_purge_exporter(ctx, 0) == 0);
+            CHECK(netflow_analyzer_decode(ctx, data_only, data_len, &meta, on_record, &decoded) == 0);
+        }
+
+        /* A different exporter can use the single slot after expiry or purge. */
+        meta.receipt_time_ns = boundary;
+        meta.exporter_key[15] = 1;
+        CHECK(netflow_analyzer_decode(ctx, packet, len, &meta, on_record, &decoded) == 1);
+        CHECK(netflow_analyzer_get_stats(ctx).templates_dropped == 0);
+        netflow_analyzer_destroy(ctx);
+    }
+
+    NetflowAnalyzerConfig invalid = {0};
+    invalid.template_lifetime_secs = -2;
+    NetflowAnalyzerContext *ctx = netflow_analyzer_create(&invalid, NULL, NULL);
+    CHECK(ctx == NULL);
+    netflow_analyzer_destroy(ctx);
+}
+
 /* Null and empty arguments are rejected with error codes, never a crash. */
 static void null_and_empty_inputs(const uint8_t *packet, uint32_t len) {
     Collector unused = {0};
@@ -311,11 +370,12 @@ int main(void) {
     CHECK(netflow_analyzer_abi_version() == NETFLOW_ANALYZER_ABI_VERSION);
 
     uint8_t packet[256];
-    uint32_t len = (uint32_t)build_v9_packet(packet);
+    uint32_t len = (uint32_t)build_v9_packet(packet, true);
 
     fused_path(packet, len);
     replay_with_manual_aging(packet, len);
     decode_only(packet, len);
+    template_lifetime(packet, len);
     null_and_empty_inputs(packet, len);
 
     if (failures != 0) {

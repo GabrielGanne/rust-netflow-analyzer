@@ -19,11 +19,10 @@ const SECOND: u64 = 1_000_000_000;
 
 fuzz_target!(|data: &[u8]| {
     // Small caps so bounded-cache admission and rejection are reachable.
-    let ctx = FlowContext::with_config(EngineConfig {
-        max_flows: 64,
-        max_templates: 16,
-        ..EngineConfig::default()
-    });
+    let mut cfg = EngineConfig::default();
+    cfg.max_flows = 64;
+    cfg.max_templates = 16;
+    let ctx = FlowContext::with_config(cfg);
     let mut now = T0;
     let mut rest = data;
     while let [hi, lo, delay, tail @ ..] = rest {

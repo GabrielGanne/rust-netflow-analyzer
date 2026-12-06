@@ -67,9 +67,15 @@ record:
 - The engine caps template storage at `max_templates` (default: 65,536). Exceeding
   the cap rejects further template definitions (counted in `templates_dropped`), protecting heap memory, but prevents
   subsequent legitimate templates from being registered until the exporter state is purged.
-- Templates expire 30 minutes after their last definition; lookup, capacity
+- Templates expire `template_lifetime` (default: 30 minutes; C:
+  `template_lifetime_secs`) after their last definition; lookup, capacity
   admission, and the aging worker reclaim expired entries. Exporters must resend
-  templates before expiry to keep their data records decodable.
+  templates before expiry to keep their data records decodable. Over UDP, set it
+  to at least 3 times the exporter's template retransmission interval
+  (RFC 7011 §8.4). `None` (C: `-1`) never expires templates, as TCP/SCTP
+  Transport Sessions require (RFC 7011 §8.1). Template Withdrawals are ignored,
+  so the host must purge the exporter when the session ends. Otherwise its
+  templates hold `max_templates` slots indefinitely.
 - `max_templates` also sizes the per-`(exporter, scope)` clock table and the
   learned sampling-rate table, each with its own count. Once either is full, new
   scopes are not clock-tracked and new sampling rates are not stored, so those
@@ -141,34 +147,38 @@ Configure `EngineConfig` parameters according to available RAM and traffic chara
 use std::time::Duration;
 use netflow_analyzer_core::{AgingConfig, ClockConfig, EngineConfig, FlowContext};
 
-let config = EngineConfig {
-    // Bound flow table to fit comfortably in available RAM.
-    // 500,000 flows ~= 275-300 MB RAM.
-    max_flows: 500_000,
+// `EngineConfig` is non-exhaustive: start from the defaults.
+let mut config = EngineConfig::default();
 
-    // Conservative template cap per context.
-    max_templates: 8_192,
+// Bound flow table to fit comfortably in available RAM.
+// 500,000 flows ~= 275-300 MB RAM.
+config.max_flows = 500_000;
 
-    // Configure aging timeouts.
-    aging: AgingConfig {
-        // Aggressive idle timeout under high-cardinality workloads
-        // to reclaim slots quickly.
-        idle_timeout: Duration::from_secs(15),
+// Conservative template cap per context.
+config.max_templates = 8_192;
 
-        // Active rollover for long-lived flows.
-        active_timeout: Duration::from_secs(60),
+// Keep templates for 3 times a 20-minute exporter refresh interval.
+config.template_lifetime = Some(Duration::from_secs(60 * 60));
 
-        // Fast sweep interval to prevent accumulation of dead flows.
-        scan_interval: Duration::from_secs(5),
-    },
+// Configure aging timeouts.
+config.aging = AgingConfig {
+    // Aggressive idle timeout under high-cardinality workloads
+    // to reclaim slots quickly.
+    idle_timeout: Duration::from_secs(15),
 
-    // Clock drift validation.
-    clock: ClockConfig {
-        // Opt in to clock validation to detect/drop timestamp poisoning.
-        sync_check_enabled: true,
-        max_skew: Duration::from_secs(300),
-        fallback_to_receipt_time: false,
-    },
+    // Active rollover for long-lived flows.
+    active_timeout: Duration::from_secs(60),
+
+    // Fast sweep interval to prevent accumulation of dead flows.
+    scan_interval: Duration::from_secs(5),
+};
+
+// Clock drift validation.
+config.clock = ClockConfig {
+    // Opt in to clock validation to detect/drop timestamp poisoning.
+    sync_check_enabled: true,
+    max_skew: Duration::from_secs(300),
+    fallback_to_receipt_time: false,
 };
 
 let ctx = FlowContext::with_config(config);
@@ -209,7 +219,7 @@ Continually monitor engine telemetry by sampling `FlowContext::stats()`:
 | `active_flows` (gauge via `ctx.active_flows()`) | Steady, well below `max_flows` | > 85% of `max_flows` | Approaching capacity. Early warning for flow cache exhaustion. |
 | `active_templates` (gauge via `ctx.active_templates()`) | Steady | > 85% of `max_templates` | Approaching template capacity. Check for template ID flooding. |
 | `templates_dropped` | 0 | Any rate increase (`rate > 0`) | `max_templates` cap reached. New template definitions are rejected and their data sets stay undecodable. Check for template ID flooding, raise `max_templates`, or purge retired exporters. |
-| `data_sets_unknown_template` | Small burst after an exporter or collector restart, then flat | Sustained rate increase | Data sets arrive for templates that are not cached: the exporter's template refresh interval exceeds the 30-minute template lifetime, templates are lost in transit, or `templates_dropped` is also rising. Their records are not decoded. |
+| `data_sets_unknown_template` | Small burst after an exporter or collector restart, then flat | Sustained rate increase | Data sets arrive for templates that are not cached: the gap between template refreshes reaches the configured `template_lifetime` (30 minutes by default), templates are lost in transit, or `templates_dropped` is also rising. Their records are not decoded. |
 | `templates_received` / `options_templates_received` | Monotonically slow growth | Rapid spike | Potential template or options flooding attack or rapid redefinition churn. |
 | `clock_dropped_packets` | 0 | Sudden spike | Exporter export-time header exceeds `max_skew`, indicating NTP failure, desynchronized device, or header timestamp tampering. (Note: validates packet headers only, not internal record timestamps). |
 | `clock_fallback_packets` | 0 | Sudden spike | Exporter clocks drifted beyond threshold; timestamps were rebased to local receipt time. |

@@ -223,12 +223,20 @@ typedef struct {
      */
     uint64_t manual_aging;
     /**
+     * Template lifetime in seconds after its latest definition or refresh.
+     * Zero selects the default (30 minutes); -1 never expires templates, for
+     * TCP/SCTP Transport Sessions, in which case the host must call
+     * `netflow_analyzer_purge_exporter` when a session ends. Any other
+     * negative value makes [`netflow_analyzer_create`] return null.
+     */
+    int64_t template_lifetime_secs;
+    /**
      * Reserved for future settings. The caller must zero these (zero-initialize
      * the whole struct); the engine ignores them today, so a new field added
      * here later defaults to "unset" for callers that only zeroed it. Kept so
      * the struct can grow without changing its size or ABI.
      */
-    uint64_t reserved[7];
+    uint64_t reserved[6];
 } NetflowAnalyzerConfig;
 
 /**
@@ -748,7 +756,8 @@ uint32_t netflow_analyzer_abi_version(void);
  * with `NETFLOW_ANALYZER_META_RECEIPT_TIME` timestamps, which the wall-clock
  * thread would otherwise age against.
  *
- * Returns null on failure to spawn the background aging thread.
+ * Returns null on an invalid `config` setting or on failure to spawn the
+ * background aging thread.
  *
  * # Safety
  * `config` must be either null or a valid pointer to a `NetflowAnalyzerConfig`.

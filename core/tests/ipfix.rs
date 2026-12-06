@@ -23,14 +23,13 @@ fn cumulative_counters_preserve_watermarks_across_active_rollover() {
     use netflow_analyzer_core::{AgingConfig, EngineConfig};
     use std::cell::RefCell;
     use std::time::Duration;
-    let ctx = FlowContext::with_config(EngineConfig {
-        aging: AgingConfig {
-            active_timeout: Duration::from_secs(1),
-            idle_timeout: Duration::from_secs(30),
-            ..AgingConfig::default()
-        },
-        ..EngineConfig::default()
-    });
+    let mut cfg = EngineConfig::default();
+    cfg.aging = AgingConfig {
+        active_timeout: Duration::from_secs(1),
+        idle_timeout: Duration::from_secs(30),
+        ..AgingConfig::default()
+    };
+    let ctx = FlowContext::with_config(cfg);
     let start = 1_700_000_000_000_000_000;
     let emitted = RefCell::new(Vec::new());
     for (step, bytes, packets) in [(0, 100u64, 10u64), (1, 150, 15), (2, 120, 12), (3, 180, 18)] {

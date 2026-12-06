@@ -28,7 +28,8 @@ pub(crate) type TemplateKey = (ExporterKey, Scope, u16);
 pub const DEFAULT_MAX_TEMPLATES: usize = 65_536;
 /// Default maximum number of active flows retained in the flow cache (1,000,000).
 pub const DEFAULT_MAX_FLOWS: usize = 1_000_000;
-pub(crate) const TEMPLATE_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// Default template lifetime (30 minutes): templates not refreshed within it expire.
+pub const DEFAULT_TEMPLATE_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
 /// `duration` in nanoseconds, saturating at `u64::MAX`.
 fn duration_ns(duration: Duration) -> u64 {
@@ -44,8 +45,9 @@ struct CachedTemplate {
 pub(crate) struct TemplateCache {
     map: DashMap<TemplateKey, CachedTemplate>,
     max_templates: usize,
-    lifetime: Duration,
-    next_expiry: Mutex<Option<u64>>,
+    /// `None` keeps templates until redefined or purged.
+    lifetime: Option<Duration>,
+    next_expiry: Mutex<Option<u128>>,
     /// Latest time any caller has supplied, used by time-less queries such
     /// as [`Self::len`] so they never move the cache's notion of time backwards.
     latest_ns: AtomicU64,
@@ -55,11 +57,7 @@ pub(crate) struct TemplateCache {
 }
 
 impl TemplateCache {
-    pub(crate) fn new(max_templates: usize) -> Self {
-        Self::with_lifetime(max_templates, TEMPLATE_LIFETIME)
-    }
-
-    fn with_lifetime(max_templates: usize, lifetime: Duration) -> Self {
+    pub(crate) fn new(max_templates: usize, lifetime: Option<Duration>) -> Self {
         Self {
             map: DashMap::new(),
             max_templates,
@@ -179,24 +177,33 @@ impl TemplateCache {
         self.latest_ns.load(Ordering::Relaxed)
     }
 
-    fn expiry_of(&self, defined_at_ns: u64) -> u64 {
-        defined_at_ns.saturating_add(duration_ns(self.lifetime))
+    /// Expiry time of a template defined at `defined_at_ns`, or `None` when
+    /// templates never expire. Finite deadlines can exceed the timestamp range.
+    fn expiry_of(&self, defined_at_ns: u64) -> Option<u128> {
+        self.lifetime
+            .map(|lifetime| u128::from(defined_at_ns) + lifetime.as_nanos())
     }
 
     fn is_expired(&self, template: &CachedTemplate, now_ns: u64) -> bool {
-        self.expiry_of(template.defined_at_ns) <= now_ns
+        self.expiry_of(template.defined_at_ns)
+            .is_some_and(|expiry| expiry <= u128::from(now_ns))
     }
 
     fn note_definition(&self, defined_at_ns: u64) {
-        let expiry = self.expiry_of(defined_at_ns);
+        let Some(expiry) = self.expiry_of(defined_at_ns) else {
+            return;
+        };
         let mut next = self.next_expiry.lock().unwrap_or_else(|e| e.into_inner());
         *next = Some(next.map_or(expiry, |current| current.min(expiry)));
     }
 
     fn sweep_if_expired(&self, now_ns: u64) {
+        if self.lifetime.is_none() {
+            return;
+        }
         let mut next = self.next_expiry.lock().unwrap_or_else(|e| e.into_inner());
         let due = match *next {
-            Some(expiry) => expiry <= now_ns,
+            Some(expiry) => expiry <= u128::from(now_ns),
             // A concurrent insert can publish a template before noting its expiry.
             None => self.count.load(Ordering::Relaxed) > 0,
         };
@@ -215,15 +222,20 @@ impl TemplateCache {
     /// Drops every template expired by `now_ns` (Unix nanoseconds).
     pub(crate) fn sweep_expired(&self, now_ns: u64) {
         self.observe(now_ns);
+        if self.lifetime.is_none() {
+            return;
+        }
         let mut next = self.next_expiry.lock().unwrap_or_else(|e| e.into_inner());
         self.sweep_expired_at(now_ns, &mut next);
     }
 
-    fn sweep_expired_at(&self, now: u64, next_expiry: &mut Option<u64>) {
+    fn sweep_expired_at(&self, now: u64, next_expiry: &mut Option<u128>) {
         *next_expiry = None;
         self.map.retain(|_, template| {
-            let expiry = self.expiry_of(template.defined_at_ns);
-            if expiry <= now {
+            let Some(expiry) = self.expiry_of(template.defined_at_ns) else {
+                return true;
+            };
+            if expiry <= u128::from(now) {
                 self.count.fetch_sub(1, Ordering::Relaxed);
                 false
             } else {
@@ -745,7 +757,7 @@ mod tests {
 
     #[test]
     fn template_cache_insert_get_and_scope() {
-        let cache = TemplateCache::new(10);
+        let cache = TemplateCache::new(10, Some(DEFAULT_TEMPLATE_LIFETIME));
         assert!(cache.is_empty());
         let d1 = Scope::V9Domain(1);
         let d2 = Scope::V9Domain(2);
@@ -761,7 +773,7 @@ mod tests {
 
     #[test]
     fn template_cache_scopes_by_exporter_and_protocol() {
-        let cache = TemplateCache::new(10);
+        let cache = TemplateCache::new(10, Some(DEFAULT_TEMPLATE_LIFETIME));
         // Same numeric domain id is a distinct key per exporter and per protocol.
         assert!(cache.insert(1, Scope::V9Domain(7), sample_template(256), T0));
         assert!(cache.insert(2, Scope::V9Domain(7), sample_template(256), T0));
@@ -786,7 +798,7 @@ mod tests {
 
     #[test]
     fn template_cache_enforces_cap_but_allows_redefinition() {
-        let cache = TemplateCache::new(1);
+        let cache = TemplateCache::new(1, Some(DEFAULT_TEMPLATE_LIFETIME));
         let d1 = Scope::V9Domain(1);
         assert!(cache.insert(SINGLE_EXPORTER, d1, sample_template(256), T0));
         // New distinct key rejected once full.
@@ -798,7 +810,7 @@ mod tests {
 
     #[test]
     fn template_cache_purge_drops_only_the_exporter() {
-        let cache = TemplateCache::new(10);
+        let cache = TemplateCache::new(10, Some(DEFAULT_TEMPLATE_LIFETIME));
         let d = Scope::V9Domain(1);
         assert!(cache.insert(1, d, sample_template(256), T0));
         assert!(cache.insert(1, Scope::IpfixDomain(2), sample_template(300), T0));
@@ -821,7 +833,7 @@ mod tests {
 
     #[test]
     fn expired_templates_cannot_decode_and_release_capacity() {
-        let cache = TemplateCache::with_lifetime(1, Duration::from_secs(60));
+        let cache = TemplateCache::new(1, Some(Duration::from_secs(60)));
         let scope = Scope::V9Domain(1);
         assert!(cache.insert(1, scope, sample_template(256), T0));
         assert!(cache.get(1, scope, 256, T0 + 59 * SECOND).is_some());
@@ -834,8 +846,35 @@ mod tests {
     }
 
     #[test]
+    fn template_deadline_can_exceed_timestamp_range() {
+        let hour_ns = 3600 * SECOND;
+        let cache = TemplateCache::new(2, Some(Duration::from_secs(2 * 3600)));
+        let scope = Scope::V9Domain(1);
+        let now = u64::MAX;
+        assert!(cache.insert(1, scope, sample_template(256), now - 2 * hour_ns));
+        assert!(cache.insert(1, scope, sample_template(257), now - hour_ns));
+
+        assert!(cache.get(1, scope, 257, now).is_some());
+        cache.sweep_due(now);
+        assert_eq!(cache.count.load(Ordering::Relaxed), 1);
+        assert!(cache.get(1, scope, 256, now).is_none());
+        assert!(cache.get(1, scope, 257, now).is_some());
+    }
+
+    #[test]
+    fn templates_without_lifetime_never_expire() {
+        let cache = TemplateCache::new(1, None);
+        let scope = Scope::IpfixDomain(1);
+        assert!(cache.insert(1, scope, sample_template(256), T0));
+        cache.sweep_expired(u64::MAX);
+        assert!(cache.get(1, scope, 256, u64::MAX).is_some());
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.insert(2, scope, sample_template(257), u64::MAX));
+    }
+
+    #[test]
     fn len_excludes_templates_expired_since_the_latest_time_seen() {
-        let cache = TemplateCache::with_lifetime(2, Duration::from_secs(60));
+        let cache = TemplateCache::new(2, Some(Duration::from_secs(60)));
         let scope = Scope::V9Domain(1);
         assert!(cache.insert(1, scope, sample_template(256), T0));
         assert!(cache.insert(1, scope, sample_template(257), T0 + 30 * SECOND));
@@ -848,7 +887,7 @@ mod tests {
 
     #[test]
     fn capacity_admission_sweeps_expired_templates() {
-        let cache = TemplateCache::with_lifetime(1, Duration::from_secs(60));
+        let cache = TemplateCache::new(1, Some(Duration::from_secs(60)));
         let scope = Scope::IpfixDomain(1);
         assert!(cache.insert(1, scope, sample_template(256), T0));
         assert!(!cache.insert(2, scope, sample_template(257), T0 + 59 * SECOND));
@@ -862,7 +901,7 @@ mod tests {
 
     #[test]
     fn capacity_admission_sweeps_when_no_expiry_is_recorded_yet() {
-        let cache = TemplateCache::with_lifetime(1, Duration::from_secs(60));
+        let cache = TemplateCache::new(1, Some(Duration::from_secs(60)));
         let scope = Scope::IpfixDomain(1);
         assert!(cache.reserve_slot());
         cache.map.insert(
@@ -881,7 +920,7 @@ mod tests {
 
     #[test]
     fn redefining_template_refreshes_its_lifetime() {
-        let cache = TemplateCache::with_lifetime(1, Duration::from_secs(60));
+        let cache = TemplateCache::new(1, Some(Duration::from_secs(60)));
         let scope = Scope::V9Domain(1);
         assert!(cache.insert(1, scope, sample_template(256), T0));
         assert!(cache.insert(1, scope, sample_template(256), T0 + 50 * SECOND));
@@ -893,7 +932,7 @@ mod tests {
 
     #[test]
     fn older_refresh_keeps_the_latest_definition_time() {
-        let cache = TemplateCache::with_lifetime(1, Duration::from_secs(1800));
+        let cache = TemplateCache::new(1, Some(Duration::from_secs(1800)));
         let scope = Scope::V9Domain(1);
         assert!(cache.insert(1, scope, sample_template(256), T0));
         let mut wider = sample_template(256);
@@ -907,7 +946,7 @@ mod tests {
 
     #[test]
     fn template_time_moving_backwards_never_expires_early() {
-        let cache = TemplateCache::with_lifetime(1, Duration::from_secs(60));
+        let cache = TemplateCache::new(1, Some(Duration::from_secs(60)));
         let scope = Scope::V9Domain(1);
         assert!(cache.insert(1, scope, sample_template(256), T0));
         assert!(cache.get(1, scope, 256, T0 - 3600 * SECOND).is_some());
@@ -916,7 +955,7 @@ mod tests {
 
     #[test]
     fn template_defined_after_clock_rollback_survives_latest_queries() {
-        let cache = TemplateCache::with_lifetime(1, Duration::from_secs(1800));
+        let cache = TemplateCache::new(1, Some(Duration::from_secs(1800)));
         let scope = Scope::V9Domain(1);
         assert!(cache.get(1, scope, 256, T0).is_none());
         let rolled_back = T0 - 3600 * SECOND;
@@ -1210,7 +1249,7 @@ mod tests {
     fn aging_handle_runs_and_stops() {
         let counters = Arc::new(InternalCounters::default());
         let flows = Arc::new(FlowCache::new(10));
-        let templates = Arc::new(TemplateCache::with_lifetime(10, Duration::from_secs(60)));
+        let templates = Arc::new(TemplateCache::new(10, Some(Duration::from_secs(60))));
         flows.upsert(SINGLE_EXPORTER, TEST_SCOPE, &fields(6), &counters, T0);
         assert!(templates.insert(SINGLE_EXPORTER, TEST_SCOPE, sample_template(256), T0));
 
@@ -1253,7 +1292,7 @@ mod tests {
         for _ in 0..20 {
             let mut handle = AgingHandle::spawn(
                 Arc::new(FlowCache::new(1)),
-                Arc::new(TemplateCache::new(1)),
+                Arc::new(TemplateCache::new(1, Some(DEFAULT_TEMPLATE_LIFETIME))),
                 Arc::new(InternalCounters::default()),
                 cfg,
                 || T0,

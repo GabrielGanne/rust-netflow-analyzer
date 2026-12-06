@@ -52,10 +52,8 @@ fn default_context_matches_new() {
 #[test]
 fn cache_cap_drops_excess_flows() {
     // A 2-field template producing distinct flows, with a flow cap of 1.
-    let cfg = EngineConfig {
-        max_flows: 1,
-        ..EngineConfig::default()
-    };
+    let mut cfg = EngineConfig::default();
+    cfg.max_flows = 1;
     let ctx = FlowContext::with_config(cfg);
 
     // Template (id 270): SRC_PORT (distinguishes flows) + PROTOCOL.
@@ -96,10 +94,8 @@ fn flow_cap_bounds_growth_under_flood() {
     const CAP: usize = 100;
     const FLOOD: usize = 1000;
 
-    let cfg = EngineConfig {
-        max_flows: CAP,
-        ..EngineConfig::default()
-    };
+    let mut cfg = EngineConfig::default();
+    cfg.max_flows = CAP;
     let ctx = FlowContext::with_config(cfg);
 
     // Each record carries a distinct source IP, so every one is a new flow key.
@@ -129,10 +125,8 @@ fn template_cap_bounds_growth_under_flood() {
     const CAP: usize = 100;
     const FLOOD: usize = 1000;
 
-    let cfg = EngineConfig {
-        max_templates: CAP,
-        ..EngineConfig::default()
-    };
+    let mut cfg = EngineConfig::default();
+    cfg.max_templates = CAP;
     let ctx = FlowContext::with_config(cfg);
 
     let mut b = Builder::new();
@@ -174,10 +168,8 @@ fn template_cap_bounds_growth_under_flood() {
 
 #[test]
 fn unknown_template_counter_tracks_cap_drops_and_expiry() {
-    let cfg = EngineConfig {
-        max_templates: 1,
-        ..EngineConfig::default()
-    };
+    let mut cfg = EngineConfig::default();
+    cfg.max_templates = 1;
     let ctx = FlowContext::with_config(cfg);
     let t0 = 1_700_000_000_000_000_000;
 
@@ -236,15 +228,62 @@ fn unknown_template_counter_tracks_cap_drops_and_expiry() {
     assert_eq!(stats.data_sets_unknown_template, 2);
 }
 
+/// Template 256 at `export_secs`, plus a data set using it when `with_template`
+/// is false.
+fn v9_template_or_data(export_secs: u64, with_template: bool) -> Vec<u8> {
+    let mut b = Builder::new();
+    b.put(9, 2)
+        .put(1, 2)
+        .put(1000, 4)
+        .put(export_secs, 4)
+        .put(1, 4)
+        .put(42, 4);
+    if with_template {
+        b.put(0, 2)
+            .put(12, 2)
+            .put(256, 2)
+            .put(1, 2)
+            .put(8, 2)
+            .put(4, 2);
+    } else {
+        b.put(256, 2).put(8, 2).put(0x0A00_0001, 4);
+    }
+    b.buf
+}
+
+#[test]
+fn template_lifetime_is_configurable() {
+    const T0_SECS: u64 = 1_700_000_000;
+    const TWO_HOURS: u64 = 2 * 3600;
+    let at = |secs: u64| PacketMeta::at(secs * 1_000_000_000);
+
+    for (lifetime, survives) in [
+        (Some(Duration::from_secs(3 * 3600)), true),
+        (None, true),
+        (Some(Duration::from_secs(3600)), false),
+    ] {
+        let mut cfg = EngineConfig::default();
+        cfg.template_lifetime = lifetime;
+        let ctx = FlowContext::with_config(cfg);
+        ctx.process(&v9_template_or_data(T0_SECS, true), at(T0_SECS))
+            .expect("template accepted");
+
+        let later = T0_SECS + TWO_HOURS;
+        let decoded = ctx
+            .process(&v9_template_or_data(later, false), at(later))
+            .expect("parse ok");
+        assert_eq!(decoded, usize::from(survives), "lifetime {lifetime:?}");
+        assert_eq!(ctx.active_templates(), usize::from(survives));
+    }
+}
+
 #[test]
 fn background_aging_evicts_and_emits() {
-    let cfg = EngineConfig {
-        aging: AgingConfig {
-            idle_timeout: Duration::ZERO,
-            active_timeout: Duration::from_secs(3600),
-            scan_interval: Duration::from_millis(10),
-        },
-        ..EngineConfig::default()
+    let mut cfg = EngineConfig::default();
+    cfg.aging = AgingConfig {
+        idle_timeout: Duration::ZERO,
+        active_timeout: Duration::from_secs(3600),
+        scan_interval: Duration::from_millis(10),
     };
     let ctx = FlowContext::with_config(cfg);
 
@@ -269,13 +308,11 @@ fn background_aging_evicts_and_emits() {
 
 #[test]
 fn clock_check_drops_skewed_packet_and_tracks_domain() {
-    let cfg = EngineConfig {
-        clock: ClockConfig {
-            sync_check_enabled: true,
-            max_skew: Duration::from_nanos(10),
-            fallback_to_receipt_time: false,
-        },
-        ..EngineConfig::default()
+    let mut cfg = EngineConfig::default();
+    cfg.clock = ClockConfig {
+        sync_check_enabled: true,
+        max_skew: Duration::from_nanos(10),
+        fallback_to_receipt_time: false,
     };
     let ctx = FlowContext::with_config(cfg);
     let export_ns = 1_700_000_000_000_000_000;
@@ -296,13 +333,11 @@ fn clock_check_drops_skewed_packet_and_tracks_domain() {
 
 #[test]
 fn clock_fallback_preserves_original_and_rebases_effective_times() {
-    let cfg = EngineConfig {
-        clock: ClockConfig {
-            sync_check_enabled: true,
-            max_skew: Duration::from_nanos(10),
-            fallback_to_receipt_time: true,
-        },
-        ..EngineConfig::default()
+    let mut cfg = EngineConfig::default();
+    cfg.clock = ClockConfig {
+        sync_check_enabled: true,
+        max_skew: Duration::from_nanos(10),
+        fallback_to_receipt_time: true,
     };
     let ctx = FlowContext::with_config(cfg);
     let export_ns = 1_700_000_000_000_000_000;
@@ -432,13 +467,11 @@ fn stop_aging_from_within_callback_does_not_deadlock() {
     // itself. `stop_aging` must not try to join that thread with itself (which
     // can deadlock or panic); it detaches instead. This mirrors the misuse of
     // calling `netflow_analyzer_destroy` from a flow callback.
-    let cfg = EngineConfig {
-        aging: AgingConfig {
-            idle_timeout: Duration::ZERO, // the decoded flow is immediately idle
-            active_timeout: Duration::from_secs(3600),
-            scan_interval: Duration::from_millis(10),
-        },
-        ..EngineConfig::default()
+    let mut cfg = EngineConfig::default();
+    cfg.aging = AgingConfig {
+        idle_timeout: Duration::ZERO, // the decoded flow is immediately idle
+        active_timeout: Duration::from_secs(3600),
+        scan_interval: Duration::from_millis(10),
     };
     let ctx = Arc::new(FlowContext::with_config(cfg));
     ctx.process(&sample_v9_packet(), PacketMeta::now())

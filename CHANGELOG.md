@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `EngineConfig::template_lifetime` makes the template lifetime configurable (default `Some(cache::DEFAULT_TEMPLATE_LIFETIME)`, 30 minutes); `None` never expires templates, for TCP/SCTP Transport Sessions, where the host must purge the exporter when the session ends. In C, `NetflowAnalyzerConfig::template_lifetime_secs` (`int64_t`: `0` default, `-1` never) takes the first `reserved` slot within the still-unreleased ABI version 6; `netflow_analyzer_create` returns null for any other negative value.
+- **Breaking:** `EngineConfig` is `#[non_exhaustive]`: build it from `EngineConfig::default()` and assign fields, since struct expressions (including `..EngineConfig::default()`) no longer compile outside the crate.
 - `NetflowAnalyzerStats::data_sets_unknown_template` counts NetFlow v9 and IPFIX data sets skipped because no live template matched their set id. It takes the second `reserved` slot of the C struct within the still-unreleased ABI version 6.
 - `NetflowAnalyzerDataRecord` shrinks from 72 to 64 bytes, one cache line: its `reserved` tail is now `[u64; 3]`. The change stays within the still-unreleased ABI version 6.
 - `NetflowAnalyzerStats::templates_dropped` counts template and options template definitions rejected because the template cache already holds `max_templates` live templates. It takes the first `reserved` slot of the C struct within the still-unreleased ABI version 6.
