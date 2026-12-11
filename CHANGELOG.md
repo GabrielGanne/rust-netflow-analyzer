@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- An IPFIX options record whose `observationDomainId` scope field names a domain other than the message header's (RFC 7011 §3.4.2.1) no longer stores its sampling rate under the header domain, where it could mis-scale that domain's flows or mark its rate ambiguous. Such cross-domain rates are now ignored, since a caller keying each header domain separately could not match them to the named domain's flows; a value of `0` (no specific domain) keeps the header domain.
+
 ### Added
 - `EngineConfig::template_lifetime` makes the template lifetime configurable (default `Some(cache::DEFAULT_TEMPLATE_LIFETIME)`, 30 minutes); `None` never expires templates, for TCP/SCTP Transport Sessions, where the host must purge the exporter when the session ends. In C, `NetflowAnalyzerConfig::template_lifetime_secs` (`int64_t`: `0` default, `-1` never) takes the first `reserved` slot within the still-unreleased ABI version 6; `netflow_analyzer_create` returns null for any other negative value.
 - **Breaking:** `EngineConfig` is `#[non_exhaustive]`: build it from `EngineConfig::default()` and assign fields, since struct expressions (including `..EngineConfig::default()`) no longer compile outside the crate.

@@ -1082,7 +1082,16 @@ impl FlowContext {
         self.counters
             .options_records_processed
             .fetch_add(1, Ordering::Relaxed);
-        if let Some(observation) = records::sampling_from_options_record(template, record) {
+        if let Some((observation, domain)) = records::sampling_with_scoped_domain(template, record)
+        {
+            // An observationDomainId scope naming another domain (RFC 7011
+            // §3.4.2.1) is not applied: callers may key each header domain
+            // under a different exporter key, so the rate could not be matched.
+            // NetFlow v9 scope fields carry v9 scope types, not IPFIX IE 149.
+            if matches!((scope, domain), (Scope::IpfixDomain(header), Some(named)) if header != named)
+            {
+                return;
+            }
             self.sampling
                 .observe(exporter, scope, observation.selector, observation.ratio);
         }

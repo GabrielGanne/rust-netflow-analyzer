@@ -36,7 +36,12 @@ protocol-tagged scope defined below (**not** a bare `observation_domain_id`
   sampling factor. A single domain can export several options records with
   **different scopes** (per interface or per sampler), each with its own rate, so
   the sampling state is additionally keyed by a sampler identity and each flow is
-  associated with the matching sampler.
+  associated with the matching sampler. An IPFIX options record whose
+  `observationDomainId` scope names a domain other than the message header's
+  (RFC 7011 §3.4.2.1) is ignored: a caller may key each header domain under a
+  different exporter key, so the rate could not be matched to that domain's
+  flows, and it must not scale the header domain either. A value of `0`
+  identifies no specific domain and keeps the header domain.
 
 ### Implemented sampling model (and its limits)
 

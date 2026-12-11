@@ -807,3 +807,23 @@ fn sampling_ignores_enterprise_zero_and_short_records() {
         None
     );
 }
+
+#[test]
+fn out_of_range_observation_domain_scope_is_rejected() {
+    // An IE 149 value wider than 32 bits names no valid domain, even when a
+    // selector would otherwise identify the sampler.
+    let template = TemplateRecord::from_options_fields(
+        260,
+        1,
+        vec![
+            field(elements::OBSERVATION_DOMAIN_ID, 8),
+            field(elements::SELECTOR_ID, 2),
+            field(elements::SAMPLING_INTERVAL, 4),
+        ],
+    );
+    let mut record = Vec::new();
+    record.extend_from_slice(&(u64::from(u32::MAX) + 1).to_be_bytes());
+    record.extend_from_slice(&3u16.to_be_bytes());
+    record.extend_from_slice(&10u32.to_be_bytes());
+    assert_eq!(sampling_from_options_record(&template, &record), None);
+}

@@ -1093,8 +1093,20 @@ pub fn sampling_from_options_record(
     template: &TemplateRecord,
     record: &[u8],
 ) -> Option<SamplingObservation> {
+    sampling_with_scoped_domain(template, record).map(|(observation, _)| observation)
+}
+
+/// Like [`sampling_from_options_record`], but also returns the value of an
+/// `observationDomainId` (IE 149) scope field, which names the domain the rate
+/// applies to when it differs from the message header's.
+pub(crate) fn sampling_with_scoped_domain(
+    template: &TemplateRecord,
+    record: &[u8],
+) -> Option<(SamplingObservation, Option<u32>)> {
     let scope_field_count = template.scope_field_count as usize;
     let mut selector = SamplerSelector::Domain;
+    let mut domain: Option<u32> = None;
+    let mut undefined_domain = false;
     let mut sampling_interval: Option<u64> = None;
     let mut random_interval: Option<u64> = None;
     let mut packet_interval: Option<u64> = None;
@@ -1138,6 +1150,17 @@ pub fn sampling_from_options_record(
             elements::SAMPLING_PACKET_SPACE if is_option_field => {
                 packet_space = Some(read_be_uint(raw))
             }
+            elements::OBSERVATION_DOMAIN_ID if !is_option_field => {
+                // Zero identifies no specific Observation Domain (IANA IE 149).
+                match u32::try_from(read_be_uint(raw)) {
+                    Ok(0) => {}
+                    Ok(id) if domain.is_some_and(|known| known != id) => {
+                        undefined_domain = true;
+                    }
+                    Ok(id) => domain = Some(id),
+                    Err(_) => undefined_domain = true,
+                }
+            }
             _ => {}
         }
     })?;
@@ -1148,10 +1171,10 @@ pub fn sampling_from_options_record(
         packet_interval,
         packet_space,
     )?;
-    if finer_scope && selector == SamplerSelector::Domain {
+    if undefined_domain || (finer_scope && selector == SamplerSelector::Domain) {
         return None;
     }
-    Some(SamplingObservation { selector, ratio })
+    Some((SamplingObservation { selector, ratio }, domain))
 }
 
 /// Resolves the decoded sampling elements into an exact [`SamplingRatio`], or

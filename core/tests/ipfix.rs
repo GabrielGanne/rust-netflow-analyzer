@@ -360,6 +360,64 @@ fn options_sampling_scales_ipfix_flow_counters() {
     assert_eq!(flows[0].proto, 6);
 }
 
+#[test]
+fn cross_domain_sampling_rates_are_ignored() {
+    // RFC 7011 §3.4.2.1: a domain-0 message may carry options records scoped to
+    // other observation domains. Those rates are neither applied to the header
+    // domain nor to the named one, so every domain stays unscaled.
+    let mut options_template = Builder::new();
+    options_template
+        .put(260, 2)
+        .put(2, 2)
+        .put(1, 2)
+        .put(149, 2) // scope: observationDomainId
+        .put(4, 2)
+        .put(34, 2) // option: samplingInterval
+        .put(4, 2);
+    let mut options = Builder::new();
+    options.put(7, 4).put(10, 4).put(8, 4).put(20, 4);
+    let ctx = FlowContext::new();
+    let buf = packet(
+        ipfix_header(0),
+        &[
+            flowset(3, &options_template.buf),
+            flowset(260, &options.buf),
+        ],
+    );
+    assert_eq!(ctx.process(&buf, PacketMeta::now()), Ok(0));
+    assert_eq!(ctx.active_samplers(), 0);
+
+    for domain in [0, 7, 8] {
+        assert_eq!(
+            ctx.sampler_ratio(
+                SINGLE_EXPORTER,
+                Scope::IpfixDomain(domain),
+                SamplerSelector::Domain
+            ),
+            None
+        );
+    }
+
+    for domain in [7, 8] {
+        let buf = packet(
+            ipfix_header(domain),
+            &[
+                flowset(2, &template_record(256, &[(1, 4)])),
+                flowset(256, &100u32.to_be_bytes()),
+            ],
+        );
+        assert_eq!(ctx.process(&buf, PacketMeta::now()), Ok(1));
+    }
+    let collected = Mutex::new(Vec::new());
+    ctx.flush(|record| collected.lock().unwrap().push((record.scope, record.bytes)));
+    let mut bytes = collected.into_inner().unwrap();
+    bytes.sort_by_key(|(scope, _)| scope.observation_domain());
+    assert_eq!(
+        bytes,
+        [(Scope::IpfixDomain(7), 100), (Scope::IpfixDomain(8), 100)]
+    );
+}
+
 /// An IPFIX message for domain 7 made of the given `(set id, body)` Sets.
 fn ipfix_message(sets: &[(u16, &[u8])]) -> Vec<u8> {
     let mut b = Builder::new();
@@ -569,4 +627,74 @@ fn data_sets_without_template_are_skipped_and_counted() {
     assert_eq!(ctx.active_flows(), 0);
     assert_eq!(stats.malformed_packets, 0);
     assert_eq!(stats.data_sets_unknown_template, 3);
+}
+
+#[test]
+fn zero_observation_domain_scope_keeps_the_header_domain() {
+    // IE 149 value 0 identifies no specific Observation Domain, so the rate
+    // stays with the message header's domain.
+    let mut options_template = Builder::new();
+    options_template
+        .put(260, 2)
+        .put(2, 2)
+        .put(1, 2)
+        .put(149, 2)
+        .put(4, 2)
+        .put(34, 2)
+        .put(4, 2);
+    let mut options = Builder::new();
+    options.put(0, 4).put(10, 4);
+    let ctx = FlowContext::new();
+    let buf = packet(
+        ipfix_header(7),
+        &[
+            flowset(3, &options_template.buf),
+            flowset(260, &options.buf),
+        ],
+    );
+    assert_eq!(ctx.process(&buf, PacketMeta::now()), Ok(0));
+    for (domain, interval) in [(0, None), (7, Some(10))] {
+        assert_eq!(
+            ctx.sampler_ratio(
+                SINGLE_EXPORTER,
+                Scope::IpfixDomain(domain),
+                SamplerSelector::Domain
+            ),
+            interval.map(|numerator| SamplingRatio {
+                numerator,
+                denominator: 1
+            })
+        );
+    }
+}
+
+#[test]
+fn conflicting_observation_domain_scopes_are_rejected() {
+    // Two nonzero observationDomainId scope fields that disagree leave the
+    // record's domain undefined, whichever order they appear in.
+    let mut options_template = Builder::new();
+    options_template
+        .put(260, 2)
+        .put(3, 2)
+        .put(2, 2)
+        .put(149, 2)
+        .put(4, 2)
+        .put(149, 2)
+        .put(4, 2)
+        .put(34, 2)
+        .put(4, 2);
+    for (first, second) in [(7, 8), (8, 7)] {
+        let mut options = Builder::new();
+        options.put(first, 4).put(second, 4).put(10, 4);
+        let ctx = FlowContext::new();
+        let buf = packet(
+            ipfix_header(7),
+            &[
+                flowset(3, &options_template.buf),
+                flowset(260, &options.buf),
+            ],
+        );
+        assert_eq!(ctx.process(&buf, PacketMeta::now()), Ok(0));
+        assert_eq!(ctx.active_samplers(), 0);
+    }
 }
